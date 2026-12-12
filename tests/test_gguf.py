@@ -93,7 +93,12 @@ class LocalServer(BaseHTTPRequestHandler):
             {
                 "choices": [],
                 "usage": {"completion_tokens": 3},
-                "timings": {"cache_n": 17, "predicted_per_second": 8.4},
+                "timings": {
+                    "cache_n": 17,
+                    "predicted_per_second": 8.4,
+                    "draft_n": 4,
+                    "draft_n_accepted": 2,
+                },
             },
         ]
         for event in events:
@@ -233,3 +238,68 @@ def test_auto_placement_and_child_cleanup(local, monkeypatch, free, expected):
         assert "--moe-cache-mib" in command and "q8_0" in command
     engine.close()
     assert stopped == ["terminated"]
+
+
+def test_qwen4_draft_head_fallback(local, monkeypatch):
+    key = b"qwen4exp.nextn_predict_layers"
+    header = b"GGUF...general.architecture\x08\0\0\0\x08" + bytes(7) + b"qwen4exp"
+    local.write_bytes(header)
+    help_text = "--spec-type draft-mtp,ngram-mod --spec-draft-n-max --spec-draft-n-ubatch"
+    assert "--spec-type" not in gguf.GGUFEngine(local)._command("server", help_text)
+    local.write_bytes(header + len(key).to_bytes(8, "little") + key + b"\x04\0\0\0\x01\0\0\0")
+    engine = gguf.GGUFEngine(local)
+    assert engine.model.mtp
+    assert "--spec-type" not in engine._command("server", "")
+    assert "--spec-type" not in gguf.GGUFEngine(local, "cpu")._command("server", help_text)
+    attempts = []
+
+    def launch(command, env):
+        attempts.append(command)
+        if "--spec-type" in command:
+            engine.process = SimpleNamespace(poll=lambda: 1)
+            raise RuntimeError("Unsupported draft head")
+
+    monkeypatch.setattr(gguf, "_matching_servers", lambda _: [])
+    monkeypatch.setattr(gguf, "binary", lambda: "server")
+    monkeypatch.setattr(gguf, "free_vram", lambda: 9 * 1024**3)
+    monkeypatch.setattr(gguf.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=help_text))
+    monkeypatch.setattr(engine, "_launch", launch)
+    engine.start(lambda **_: None)
+    assert len(attempts) == 2
+    assert "draft-mtp,ngram-mod" in attempts[0] and "--spec-type" not in attempts[1]
+    engine.close()
+
+
+def test_stream_deltas_and_one_shared_probe_per_followup(server, monkeypatch):
+    probes = []
+
+    def find(path):
+        probes.append(path)
+        return [server.server_port]
+
+    monkeypatch.setattr(gguf, "_matching_servers", find)
+    runtime = studio.Runtime()
+    args = {
+        "model": "GGUF · tuned.gguf",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tokens": 128,
+        "temperature": 0,
+        "streamDeltas": True,
+    }
+    events = []
+
+    def send(**event):
+        events.append(event)
+
+    runtime.run("load", args, send)
+    probes.clear()
+    runtime.run("chat", args, send)
+    assert len(probes) == 1
+    assert [r["delta"] for r in events if "delta" in r] == ["Blue", " skies"]
+    assert [r["answer"] for r in events if "answer" in r] == ["Blue skies"]
+    assert events[-1]["stats"]["accepted"] == 2
+    assert events[-1]["stats"]["drafted"] == 4
+    server.busy = True
+    with pytest.raises(RuntimeError, match="busy"):
+        runtime.run("chat", args, send)
+    runtime.release()

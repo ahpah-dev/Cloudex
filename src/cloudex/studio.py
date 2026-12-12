@@ -222,7 +222,7 @@ class Runtime:
             self.release()
             self.engine = GGUFEngine(model.path, mode, context)
         try:
-            self.engine.start(send)
+            self.engine.start(send, for_chat=action == "chat")
         except BaseException:
             self.release()
             raise
@@ -235,7 +235,11 @@ class Runtime:
         else:
             send(status="Generating", active=self.key)
             answer, stats = self.engine.chat(
-                args["messages"], min(2048, int(args["tokens"])), float(args["temperature"]), send
+                args["messages"],
+                min(2048, int(args["tokens"])),
+                float(args["temperature"]),
+                send,
+                deltas=args.get("streamDeltas") is True,
             )
             self.key[-1] = self.engine.label
             send(done=True, active=self.key, answer=answer, stats=stats)

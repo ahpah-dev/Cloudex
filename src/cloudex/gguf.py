@@ -30,6 +30,7 @@ class Checkpoint:
     size: int
     parts: int
     architecture: str
+    mtp: bool = False
 
 
 def checkpoint(path):
@@ -43,6 +44,7 @@ def checkpoint(path):
         raise ValueError("Invalid GGUF shard count.")
     size = 0
     architecture = ""
+    mtp = False
     for i in range(1, count + 1):
         file = path if i == 1 else path.with_name(f"{part[1]}-{i:05}-of-{part[3]}{path.suffix}")
         with file.open("rb") as stream:
@@ -51,8 +53,15 @@ def checkpoint(path):
             raise ValueError(f"Invalid GGUF file {file.name}.")
         if i == 1 and (match := ARCH.search(header)):
             architecture = match[2][: match[1][0]].decode("ascii")
+            # Qwen4 GGUFs can ship without the optional next-token prediction head.
+            # Match the length-prefixed key and its GGUF uint32 value in metadata.
+            name = architecture.encode("ascii") + b".nextn_predict_layers"
+            marker = len(name).to_bytes(8, "little") + name + (4).to_bytes(4, "little")
+            if architecture.startswith("qwen4") and marker in header:
+                layers = header.partition(marker)[2][:4]
+                mtp = len(layers) == 4 and int.from_bytes(layers, "little") > 0
         size += file.stat().st_size
-    return Checkpoint(path, size, count, architecture)
+    return Checkpoint(path, size, count, architecture, mtp)
 
 
 def catalog(root):
@@ -220,7 +229,7 @@ class GGUFEngine:
             )
         return False
 
-    def _command(self, executable, help_text):
+    def _command(self, executable, help_text, *, draft=True):
         cmd = [
             executable,
             "--host",
@@ -260,6 +269,31 @@ class GGUFEngine:
                 cmd.append("--cpu-moe")
             if "--moe-cache-mib" in help_text:
                 cmd.extend(["--moe-cache-mib", "auto"])
+            if (
+                draft
+                and self.model.mtp
+                and all(
+                    option in help_text
+                    for option in (
+                        "--spec-type",
+                        "draft-mtp",
+                        "--spec-draft-n-max",
+                        "--spec-draft-n-ubatch",
+                    )
+                )
+            ):
+                # The target verifies the embedded draft head. Keep its scratch
+                # allocation small so the expert cache retains room on the GPU.
+                cmd.extend(
+                    [
+                        "--spec-type",
+                        "draft-mtp,ngram-mod" if "ngram-mod" in help_text else "draft-mtp",
+                        "--spec-draft-n-max",
+                        "4",
+                        "--spec-draft-n-ubatch",
+                        "64",
+                    ]
+                )
         return cmd
 
     def _read_logs(self, stream):
@@ -267,11 +301,14 @@ class GGUFEngine:
             for line in stream:
                 self.logs.append(line.strip()[:500])
 
-    def start(self, send):
+    def start(self, send, *, for_chat=False):
         if self.process is not None:
             if self.process.poll() is None:
                 return
             self.close()
+        if for_chat and self.port is not None:
+            # chat() verifies the file and selects an idle server right before sending.
+            return
         if self.mode == "auto" and self._reuse():
             send(status=f"Using local llama.cpp on port {self.port}")
             return
@@ -295,46 +332,60 @@ class GGUFEngine:
             creationflags=HIDDEN,
             check=True,
         ).stdout
-        with socket.socket() as sock:
-            sock.bind((HOST, 0))
-            self.port = sock.getsockname()[1]
-        self.token = secrets.token_urlsafe(32)
-        self.logs.clear()
-        try:
-            self.process = subprocess.Popen(
-                self._command(executable, help_text),
-                env=env,
-                creationflags=HIDDEN,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                encoding="utf-8",
-                errors="replace",
-            )
-            reader = threading.Thread(
-                target=self._read_logs, args=(self.process.stdout,), daemon=True
-            )
-            reader.start()
-            deadline = time.monotonic() + 300
-            while time.monotonic() < deadline:
-                if self.process.poll() is not None:
-                    reader.join(timeout=1)
-                    lines = [s for s in self.logs if "error" in s.lower() or "fail" in s.lower()]
-                    detail = " ".join((lines or list(self.logs))[:3]).replace(self.token, "***")
-                    raise RuntimeError("llama.cpp could not load this GGUF. " + detail[:450])
-                try:
-                    if self._json("/health").get("status") == "ok":
-                        self.label = self.placement.upper()
-                        return
-                except (OSError, RuntimeError, http.client.HTTPException):
-                    pass
-                time.sleep(0.25)
-            raise RuntimeError("Timed out loading GGUF. Try a smaller quantization or context.")
-        except BaseException:
-            self.close()
-            raise
+        for draft in (True, False):
+            with socket.socket() as sock:
+                sock.bind((HOST, 0))
+                self.port = sock.getsockname()[1]
+            self.token = secrets.token_urlsafe(32)
+            command = self._command(executable, help_text, draft=draft)
+            try:
+                self._launch(command, env)
+                return
+            except BaseException as exc:
+                retry = (
+                    isinstance(exc, RuntimeError)
+                    and "--spec-type" in command
+                    and self.process is not None
+                    and self.process.poll() is not None
+                )
+                self.close()
+                if not retry:
+                    raise
+                send(status="Retrying without the draft head")
 
-    def chat(self, messages, tokens, temperature, send):
+    def _launch(self, command, env):
+        self.logs.clear()
+        self.process = subprocess.Popen(
+            command,
+            env=env,
+            creationflags=HIDDEN,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
+        reader = threading.Thread(target=self._read_logs, args=(self.process.stdout,), daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                reader.join(timeout=1)
+                lines = [s for s in self.logs if "error" in s.lower() or "fail" in s.lower()]
+                detail = " ".join((lines or list(self.logs))[:3]).replace(self.token, "***")
+                raise RuntimeError("llama.cpp could not load this GGUF. " + detail[:450])
+            try:
+                if self._json("/health").get("status") == "ok":
+                    self.label = self.placement.upper() + (
+                        " · MTP" if "--spec-type" in command else ""
+                    )
+                    return
+            except (OSError, RuntimeError, http.client.HTTPException):
+                pass
+            time.sleep(0.25)
+        raise RuntimeError("Timed out loading GGUF. Try a smaller quantization or context.")
+
+    def chat(self, messages, tokens, temperature, send, *, deltas=False):
         if not messages or any(
             not isinstance(m, dict)
             or m.get("role") not in ("user", "system", "assistant")
@@ -379,7 +430,7 @@ class GGUFEngine:
                 payload["logit_bias"] = self.inkling_bias
         start = time.perf_counter()
         first = None
-        answer = ""
+        chunks = []
         timings = {}
         count = 0
         complete = False
@@ -403,8 +454,11 @@ class GGUFEngine:
                         if text:
                             if first is None:
                                 first = time.perf_counter()
-                            answer += text
-                            send(answer=answer)
+                            chunks.append(text)
+                            if deltas:
+                                send(delta=text)
+                            else:
+                                send(answer="".join(chunks))
         except (OSError, http.client.HTTPException) as exc:
             raise RuntimeError(f"Local llama.cpp stream interrupted. {exc}") from exc
         elapsed = time.perf_counter() - start
@@ -413,12 +467,14 @@ class GGUFEngine:
         if first is None:
             raise RuntimeError("No visible text generated. Increase the response limit.")
         count = timings.get("predicted_n") or count
-        return answer, {
+        return "".join(chunks), {
             "count": count,
             "rate": count / elapsed,
             "reused": timings.get("cache_n", 0),
             "first_ms": (first - start) * 1000,
             "decode": timings.get("predicted_per_second") or 0,
+            "drafted": timings.get("draft_n", 0),
+            "accepted": timings.get("draft_n_accepted", 0),
         }
 
     def bench(self, prompt, send):

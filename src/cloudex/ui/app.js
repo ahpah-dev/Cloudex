@@ -35,6 +35,7 @@ const settings={model:"",device:"auto",weights:"auto",kv:"native",adapter:"",ggu
 const chats=get("history",[]);
 let active=null, task=null, attachment=null, info={models:[],adapters:[]}, panel="";
 const styles={
+ Quick:["Direct answers and greedy decoding for everyday Qwen4 chat","For everyday questions, answer in 1–3 short sentences. Skip headings and introductions. Give full details for complex tasks or when asked."],
  Balanced:["Natural answers for everyday questions",""],
  Concise:["Focus on the essential details","Be brief and answer directly."],
  Detailed:["Explain concepts with examples","Give a clear detailed answer with examples."],
@@ -57,13 +58,21 @@ function save(){
 const isGGUF=(name=settings.model)=>name.startsWith("GGUF · ");
 const ggufName=name=>name.slice("GGUF · ".length).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,"");
 const sharedServer=key=>key?.[3]==="gguf" && key[5].startsWith("Shared");
+function isQwen4(){
+ const arch=info.gguf?.[settings.model]?.architecture;
+ return isGGUF() && (arch?arch.startsWith("qwen4"):/\bqwen4\b/i.test(settings.model));
+}
+function responseStyle(){
+ if(!isQwen4())return settings.style;
+ return settings.qwenStyle || (settings.style==="Balanced"?"Quick":settings.style);
+}
 function display(){
  const gguf=isGGUF();
  $("#modelName").textContent=gguf?ggufName(settings.model):
    settings.model.split("--").at(-1).replace(/-Instruct$/i,"").replace(/-(\d)/," · $1")||"Select model";
  $("#model .gem").innerHTML=icon(gguf?"box":"gem");
  $("#model").title=settings.model;
- $("#styleName").textContent=settings.style;
+ $("#styleName").textContent=responseStyle();
  const key=gguf?[settings.model,settings.ggufMode,settings.context,"gguf",""]:
    [settings.model,settings.device,settings.weights,settings.kv,settings.adapter];
  const loaded=info.active && key.every((value,i)=>value===info.active[i]);
@@ -213,19 +222,30 @@ $("#composer").onsubmit=async e=>{
  document.body.classList.add("talking");
  clearAttachment();input.value="";resize();
  const messages=active.messages.map(m=>({role:m.role,content:m.content+(m.file?"\n\n"+m.file.name+"\n"+m.file.text:"")}));
- const instruction=styles[settings.style][1];
+ const style=responseStyle(),instruction=styles[style][1];
  if(instruction)messages.unshift({role:"system",content:instruction});
  const reply={role:"assistant",content:""},body=message(reply);
  body.append(node("span","Starting","busy"));log.scrollTop=log.scrollHeight;
+ // A single paint per frame keeps bursts of accepted draft tokens responsive.
+ let frame=0;
+ const live=document.createTextNode("");
+ function paint(){
+   frame=0;
+   const follow=log.scrollHeight-log.scrollTop-log.clientHeight<100;
+   if(!live.parentNode)body.replaceChildren(live);
+   live.data=reply.content;
+   if(follow)log.scrollTop=log.scrollHeight;
+ }
  try{
-   await request("chat",{messages},event=>{
-     const follow=log.scrollHeight-log.scrollTop-log.clientHeight<100;
+   await request("chat",{messages,style,streamDeltas:true,temperature:style==="Quick"?0:settings.temperature},event=>{
      if(event.status)body.replaceChildren(node("span",event.status,"busy"));
-     if(event.answer!==undefined){reply.content=event.answer;body.textContent=reply.content;}
+     if(event.delta)reply.content+=event.delta;
+     if(event.answer!==undefined)reply.content=event.answer;
+     if(reply.content&&!frame)frame=requestAnimationFrame(paint);
      if(event.stats)reply.stats=event.stats;
-     if(follow)log.scrollTop=log.scrollHeight;
    });
  }catch(err){$("#notice").textContent=err.name==="AbortError"?"Generation stopped.":err.message;}
+ if(frame){cancelAnimationFrame(frame);paint();}
  if(reply.content){
    active.messages.push(reply);finish(body,reply);save();
  }else{
@@ -273,6 +293,11 @@ function stats(data){
        const value=result[key];
        tr.append(node("td",Number.isFinite(value)?value.toFixed(key==="count"||key==="reused"?0:1):"—"));
      }
+     table.append(tr);
+   }
+   if(data.gguf.some(r=>r.drafted)){
+     const tr=node("tr");tr.append(node("td","Drafts accepted"));
+     for(const r of data.gguf)tr.append(node("td",r.drafted?r.accepted+" / "+r.drafted:"—"));
      table.append(tr);
    }
    feedback.replaceChildren(table);return;
@@ -351,9 +376,10 @@ function openPanel(kind){
  content.replaceChildren();notify("");$("h2").textContent=titles[kind];
  if(kind==="style"){
    for(const [key,[description]] of Object.entries(styles)){
-     const button=node("button",key,"choice"+(settings.style===key?" active":""));
+     if(key==="Quick"&&!isQwen4())continue;
+     const button=node("button",key,"choice"+(responseStyle()===key?" active":""));
      button.append(node("small",description));
-     button.onclick=()=>{settings.style=key;save();display();dialog.close();input.focus();};
+     button.onclick=()=>{settings[isQwen4()?"qwenStyle":"style"]=key;save();display();dialog.close();input.focus();};
      content.append(button);
    }
  }else if(kind==="search"){
@@ -384,9 +410,13 @@ function openPanel(kind){
    }
    const tokens=select("tokens","Response limit",[64,128,256,512,1024,2048].map(n=>[n,n+" tokens"]),settings.tokens);
    const temperature=select("temperature","Temperature",[0,0.2,0.4,0.6,0.8,1].map(t=>[t,t===0?"0 · greedy":String(t)]),settings.temperature);
+   if(responseStyle()==="Quick"){
+     temperature.value="0";temperature.disabled=true;
+     content.append(node("p","Quick uses greedy decoding. Choose another response style to adjust temperature."));
+   }
    row(["Save settings",()=>{
      if(task)return notify("Wait for the current task to finish.",true);
-     Object.assign(settings,backend(),{tokens:+tokens.value,temperature:+temperature.value});
+     Object.assign(settings,backend(),{tokens:+tokens.value,temperature:temperature.disabled?settings.temperature:+temperature.value});
      display();save();dialog.close();
    },true]);
  }else if(kind==="tune" && isGGUF()){
