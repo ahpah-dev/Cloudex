@@ -64,7 +64,7 @@ function isQwen4(){
 }
 function responseStyle(){
  if(!isQwen4())return settings.style;
- return settings.qwenStyle || (settings.style==="Balanced"?"Quick":settings.style);
+ return settings.qwenStyle || settings.style;
 }
 function display(){
  const gguf=isGGUF();

@@ -49,11 +49,13 @@ GGUF benchmarks run the same prompt twice with greedy decoding and up to 16 gene
 
 ### Faster everyday chat on Qwen4
 
-Studio defaults Qwen4 GGUF chat to **Quick** when the previous style was Balanced. Quick uses greedy decoding and asks for short, direct answers to everyday questions. It keeps your context, message history and output budget. Ask for more detail when needed. Select **Quick** in the composer and choose **Balanced** to restore the usual style and sampling temperature. Studio remembers this choice separately for Qwen4.
+Studio keeps the selected style and temperature for Qwen4. **Balanced** is the default. **Quick** is optional. Quick uses greedy decoding and asks for short, direct answers to everyday questions. It keeps your context, message history and output budget. Ask for more detail when needed. Select **Quick** in the composer and choose **Balanced** to restore the usual style and sampling temperature. Studio remembers this choice separately for Qwen4.
 
 For compatible Qwen4 GGUFs with an embedded multi-token prediction head, a new GPU or hybrid server can propose up to four tokens per step. The main model checks the drafts. If the server exits while starting this feature, Cloudex retries without it. Shared servers keep their existing settings. The benchmark panel reports how many drafts the model accepted when the server supplies those counts.
 
 Time to a complete answer depends on the number of generated tokens, expert cache hits, prompt length and system memory pressure. **Benchmarks** sends the same prompt twice without the Quick style instruction to isolate runtime performance. Use several fresh questions in Chat to compare everyday latency.
+
+The optional [SM120 CUDA backend](kernels/blackwell/README.md) provides specialized expert-cache and reduction kernels for compatible Qwen4 GGUF builds on RTX Blackwell. Its benchmark checks equal token IDs at a fixed output length.
 
 ### Live Hugging Face Model Hub
 

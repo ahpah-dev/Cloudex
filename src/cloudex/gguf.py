@@ -8,6 +8,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -74,6 +75,42 @@ def catalog(root):
     return models
 
 
+def blackwell_binary():
+    """Use only an explicitly installed side build, never executable files in a model."""
+    path = os.environ.get("CLOUDEX_SM120_SERVER")
+    if path:
+        candidate = Path(path).expanduser().absolute()
+        if not candidate.is_file():
+            raise ValueError("CLOUDEX_SM120_SERVER must point to a custom llama-server executable.")
+        return str(candidate)
+    # Windows Studio installs the tested build next to its own interpreter.
+    candidate = Path(sys.prefix) / "cloudex-sm120" / "llama-server.exe"
+    if candidate.is_file() and candidate.with_name("verified").is_file():
+        return str(candidate)
+    return None
+
+
+def tuned_split(executable, model, context, free):
+    """Apply a locally measured profile only to its exact model and memory budget."""
+    path = Path(executable).with_name("qwen4-profile.json")
+    if not path.is_file() or free is None or context > 4096:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            data["file"] == model.path.name
+            and data["bytes"] == model.size
+            and free >= data["vram_mib"] * 1024**2
+            and psutil.virtual_memory().available >= data["ram_mib"] * 1024**2
+            and 1 <= int(data["host_layers"]) <= 256
+            and 64 <= int(data["cache_mib"]) < free // 1024**2
+        ):
+            return int(data["host_layers"]), int(data["cache_mib"]), data["custom"] is True
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
 def binary():
     custom = os.environ.get("CLOUDEX_LLAMA_SERVER")
     unsloth = Path.home() / ".unsloth/llama.cpp/build/bin/Release/llama-server.exe"
@@ -124,14 +161,14 @@ def _matching_servers(path):
     return [port for _, port in sorted(matches, reverse=True)]
 
 
-def free_vram():
-    """Return free bytes on the least busy NVIDIA GPU, or None if unavailable."""
+def gpu_info():
+    """Return (free bytes, compute capability) for the NVIDIA GPU with most free VRAM."""
     query = shutil.which("nvidia-smi")
     if not query:
-        return None
+        return None, None
     try:
         free = subprocess.run(
-            [query, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            [query, "--query-gpu=memory.free,compute_cap", "--format=csv,noheader,nounits"],
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -139,9 +176,16 @@ def free_vram():
             creationflags=HIDDEN,
             check=True,
         ).stdout
-        return max(int(line) for line in free.splitlines()) * 1024**2
+        return max(
+            (int(amount) * 1024**2, capability.strip())
+            for amount, capability in (line.split(",") for line in free.splitlines())
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+        return None, None
+
+
+def free_vram():
+    return gpu_info()[0]
 
 
 class GGUFEngine:
@@ -229,7 +273,7 @@ class GGUFEngine:
             )
         return False
 
-    def _command(self, executable, help_text, *, draft=True):
+    def _command(self, executable, help_text, *, draft=True, split=None):
         cmd = [
             executable,
             "--host",
@@ -263,12 +307,14 @@ class GGUFEngine:
                 cmd.extend(["--fit", "off"])
         else:
             cmd.extend(["--flash-attn", "on", "-ctk", "q8_0", "-ctv", "q8_0"])
-            if "--fit-target" in help_text:
+            if split:
+                cmd.extend(["--fit", "off", "-ngl", "all", "-ncmoe", str(split[0])])
+            elif "--fit-target" in help_text:
                 cmd.extend(["--fit", "on", "--fit-target", "768"])
             if self.mode == "hybrid":
                 cmd.append("--cpu-moe")
             if "--moe-cache-mib" in help_text:
-                cmd.extend(["--moe-cache-mib", "auto"])
+                cmd.extend(["--moe-cache-mib", str(split[1]) if split else "auto"])
             if (
                 draft
                 and self.model.mtp
@@ -312,14 +358,29 @@ class GGUFEngine:
         if self.mode == "auto" and self._reuse():
             send(status=f"Using local llama.cpp on port {self.port}")
             return
-        executable = binary()
-        free = free_vram() if self.mode == "auto" else None
-        self.placement = "cpu" if free is not None and free < 1536 * 1024**2 else self.mode
+        free, capability = gpu_info() if self.mode != "cpu" else (None, None)
+        self.placement = (
+            "cpu"
+            if self.mode == "auto" and free is not None and free < 1536 * 1024**2
+            else self.mode
+        )
+        optimized = None
+        if (
+            self.placement != "cpu"
+            and self.model.architecture.startswith("qwen4")
+            and capability == "12.0"
+            and not os.environ.get("CLOUDEX_LLAMA_SERVER")
+            and os.environ.get("CLOUDEX_SM120") != "0"
+        ):
+            optimized = blackwell_binary()
+        executable = optimized or binary()
         if self.placement != self.mode:
             send(status="Starting on CPU · low free VRAM")
         else:
             send(status="Starting llama.cpp · " + self.placement.upper())
         env = os.environ.copy()
+        if optimized:
+            env["CLOUDEX_SM120"] = "1"
         if self.placement == "cpu":
             env["CUDA_VISIBLE_DEVICES"] = ""
         help_text = subprocess.run(
@@ -332,26 +393,45 @@ class GGUFEngine:
             creationflags=HIDDEN,
             check=True,
         ).stdout
-        for draft in (True, False):
+        split = None
+        if optimized and self.mode == "auto" and "--moe-cache-mib" in help_text:
+            split = tuned_split(executable, self.model, self.context, free)
+        if split:
+            env.update(
+                LLAMA_MOE_CACHE_DEVICE="1",
+                LLAMA_MOE_CACHE_MATERIALIZE="1",
+                LLAMA_MOE_LAYER_MAJOR="1",
+                GGML_CUDA_GRAPH_OPT="1",
+                GGML_CUDA_PDL="1",
+            )
+            if "CLOUDEX_SM120" not in os.environ:
+                env["CLOUDEX_SM120"] = "1" if split[2] else "0"
+        for draft, profile in ([(True, split)] if split else []) + [(True, None), (False, None)]:
             with socket.socket() as sock:
                 sock.bind((HOST, 0))
                 self.port = sock.getsockname()[1]
             self.token = secrets.token_urlsafe(32)
-            command = self._command(executable, help_text, draft=draft)
+            command = self._command(executable, help_text, draft=draft, split=profile)
             try:
                 self._launch(command, env)
+                if optimized:
+                    self.label += " · SM120" if env["CLOUDEX_SM120"] == "1" else " · Tuned"
                 return
             except BaseException as exc:
                 retry = (
                     isinstance(exc, RuntimeError)
-                    and "--spec-type" in command
+                    and (profile or "--spec-type" in command)
                     and self.process is not None
                     and self.process.poll() is not None
                 )
                 self.close()
                 if not retry:
                     raise
-                send(status="Retrying without the draft head")
+                send(
+                    status="Retrying with automatic placement"
+                    if profile
+                    else "Retrying without the draft head"
+                )
 
     def _launch(self, command, env):
         self.logs.clear()

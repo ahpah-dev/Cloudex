@@ -215,7 +215,9 @@ def test_auto_placement_and_child_cleanup(local, monkeypatch, free, expected):
 
     monkeypatch.setattr(gguf, "_matching_servers", lambda _: [])
     monkeypatch.setattr(gguf, "binary", lambda: "llama-server")
-    monkeypatch.setattr(gguf, "free_vram", lambda: free * 1024**2 if free is not None else None)
+    monkeypatch.setattr(
+        gguf, "gpu_info", lambda: (free * 1024**2 if free is not None else None, "12.0")
+    )
     monkeypatch.setattr(
         gguf.subprocess,
         "run",
@@ -261,7 +263,7 @@ def test_qwen4_draft_head_fallback(local, monkeypatch):
 
     monkeypatch.setattr(gguf, "_matching_servers", lambda _: [])
     monkeypatch.setattr(gguf, "binary", lambda: "server")
-    monkeypatch.setattr(gguf, "free_vram", lambda: 9 * 1024**3)
+    monkeypatch.setattr(gguf, "gpu_info", lambda: (9 * 1024**3, "12.0"))
     monkeypatch.setattr(gguf.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=help_text))
     monkeypatch.setattr(engine, "_launch", launch)
     engine.start(lambda **_: None)
@@ -303,3 +305,69 @@ def test_stream_deltas_and_one_shared_probe_per_followup(server, monkeypatch):
     with pytest.raises(RuntimeError, match="busy"):
         runtime.run("chat", args, send)
     runtime.release()
+
+
+@pytest.mark.parametrize(
+    ("architecture", "capability", "vram", "enabled", "expect_sm120"),
+    [
+        ("qwen4exp", "12.0", 10, "1", True),
+        ("qwen4exp", "12.0", 10, "0", False),
+        ("qwen4exp", "12.0", 1, "1", False),
+        ("qwen4exp", "8.9", 10, "1", False),
+        ("inkling2_loop", "12.0", 10, "1", False),
+    ],
+)
+def test_sm120_dispatch(local, monkeypatch, architecture, capability, vram, enabled, expect_sm120):
+    import dataclasses
+
+    monkeypatch.delenv("CLOUDEX_LLAMA_SERVER", raising=False)
+    monkeypatch.setenv("CLOUDEX_SM120", enabled)
+    monkeypatch.setattr(gguf, "_matching_servers", lambda _: [])
+    monkeypatch.setattr(gguf, "binary", lambda: "stock")
+    monkeypatch.setattr(gguf, "blackwell_binary", lambda: "custom")
+    monkeypatch.setattr(gguf, "gpu_info", lambda: (vram * 1024**3, capability))
+    monkeypatch.setattr(gguf.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=""))
+    engine = gguf.GGUFEngine(local)
+    engine.model = dataclasses.replace(engine.model, architecture=architecture)
+    launches = []
+
+    def launch(command, env):
+        launches.append(command[0])
+        if expect_sm120:
+            assert env["CLOUDEX_SM120"] == "1"
+
+    monkeypatch.setattr(engine, "_launch", launch)
+    engine.start(lambda **_: None)
+    assert launches == ["custom" if expect_sm120 else "stock"]
+    engine.close()
+
+
+def test_profile_only_for_matching_weights_and_budget(local, monkeypatch):
+    model = gguf.checkpoint(local)
+    runtime = local.with_name("llama-server.exe")
+    data = {
+        "file": local.name,
+        "bytes": model.size,
+        "host_layers": 20,
+        "cache_mib": 2816,
+        "ram_mib": 6850,
+        "vram_mib": 10900,
+        "custom": False,
+    }
+    local.with_name("qwen4-profile.json").write_text(json.dumps(data))
+    monkeypatch.setattr(
+        gguf.psutil, "virtual_memory", lambda: SimpleNamespace(available=8 * 1024**3)
+    )
+    free = 11 * 1024**3
+    plan = gguf.tuned_split(runtime, model, 2048, free)
+    assert plan == (20, 2816, False)
+    assert gguf.tuned_split(runtime, model, 8192, free) is None
+    assert gguf.tuned_split(runtime, model, 2048, free // 2) is None
+    command = gguf.GGUFEngine(local)._command("server", "--moe-cache-mib", split=plan)
+    assert command[command.index("-ncmoe") + 1] == "20"
+    assert command[command.index("--moe-cache-mib") + 1] == "2816"
+    assert command[command.index("-ctk") + 1] == "q8_0"
+    local.write_bytes(b"GGUFchanged")
+    assert gguf.tuned_split(runtime, gguf.checkpoint(local), 2048, free) is None
+    monkeypatch.setattr(gguf.psutil, "virtual_memory", lambda: SimpleNamespace(available=1024**3))
+    assert gguf.tuned_split(runtime, model, 2048, free) is None
