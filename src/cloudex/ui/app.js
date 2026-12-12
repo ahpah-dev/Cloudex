@@ -1,6 +1,11 @@
 "use strict";
 const $ = selector => document.querySelector(selector);
 const paths = {
+ discover:"M22 12A10 10 0 1 1 2 12a10 10 0 1 1 20 0ZM16 8l-2 6-6 2 2-6Z",
+ download:"M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+ heart:"M12 21 4 13a6 6 0 0 1 8-9 6 6 0 0 1 8 9Z",
+ back:"M20 12H4m7-7-7 7 7 7",
+ external:"M14 4h6v6m0-6-10 10M9 5H4v15h15v-5",
  panel:"M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M9 3v18",
  plus:"M5 12h14M12 5v14", x:"M6 6l12 12M18 6 6 18",
  search:"M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5",
@@ -26,7 +31,7 @@ function icon(name){
 document.querySelectorAll("[data-icon]").forEach(el=>el.insertAdjacentHTML("afterbegin",icon(el.dataset.icon)));
 const input=$("#prompt"), dialog=$("dialog"), log=$("#log"), content=$("#content"), feedback=$("#feedback");
 const get=(key,fallback)=>JSON.parse(localStorage.getItem("cloudex."+key) || "null") ?? fallback;
-const settings={model:"",device:"auto",weights:"auto",kv:"native",adapter:"",tokens:512,temperature:0.4,style:"Balanced",...get("settings",{})};
+const settings={model:"",device:"auto",weights:"auto",kv:"native",adapter:"",ggufMode:"auto",context:2048,tokens:512,temperature:0.4,style:"Balanced",...get("settings",{})};
 const chats=get("history",[]);
 let active=null, task=null, attachment=null, info={models:[],adapters:[]}, panel="";
 const styles={
@@ -49,13 +54,22 @@ function save(){
    localStorage.setItem("cloudex.history",JSON.stringify(chats));
  }catch{$("#notice").textContent="Storage full. Delete an older chat to save new messages.";}
 }
+const isGGUF=(name=settings.model)=>name.startsWith("GGUF · ");
+const ggufName=name=>name.slice("GGUF · ".length).replace(/(?:-\d{5}-of-\d{5})?\.gguf$/i,"");
+const sharedServer=key=>key?.[3]==="gguf" && key[5].startsWith("Shared");
 function display(){
- $("#modelName").textContent=settings.model.replace(/-Instruct$/i,"").replace(/-(\d)/," · $1")||"Select model";
+ const gguf=isGGUF();
+ $("#modelName").textContent=gguf?ggufName(settings.model):
+   settings.model.split("--").at(-1).replace(/-Instruct$/i,"").replace(/-(\d)/," · $1")||"Select model";
+ $("#model .gem").innerHTML=icon(gguf?"box":"gem");
  $("#model").title=settings.model;
  $("#styleName").textContent=settings.style;
- const loaded=info.active && info.active[0]===settings.model && info.active[1]===settings.device &&
-   info.active[2]===settings.weights && info.active[3]===settings.kv && info.active[4]===settings.adapter;
- $("#state").textContent=task && task.kind!=="chat"?"Working":loaded?"Local · "+info.active[5].toUpperCase():settings.model?"Local engine":"No model";
+ const key=gguf?[settings.model,settings.ggufMode,settings.context,"gguf",""]:
+   [settings.model,settings.device,settings.weights,settings.kv,settings.adapter];
+ const loaded=info.active && key.every((value,i)=>value===info.active[i]);
+ const ready=loaded && (gguf?info.active[5]:"Local · "+info.active[5].toUpperCase());
+ $("#state").textContent=task && task.kind!=="chat"?"Working":ready||(settings.model?"Local engine":"No model");
+ if(dialog.open && panel==="models")updateLoaded();
  $("#status").classList.toggle("wait",!settings.model || !!task);
  $("#send").innerHTML=icon(task?.kind==="chat"?"stop":"up");
  $("#send").title=task?.kind==="chat"?"Stop generating":"Send message";
@@ -65,8 +79,8 @@ function display(){
 async function refresh(){
  const r=await fetch("/info"); if(!r.ok)throw Error("Cloudex is unavailable.");
  info=await r.json();
- if(!info.models.includes(settings.model))settings.model=info.models[0]||"";
- if(!info.adapters.includes(settings.adapter))settings.adapter="";
+ if(!info.models.includes(settings.model))settings.model=info.models.find(name=>!isGGUF(name)&&!name.includes("--"))||info.models[0]||"";
+ if(isGGUF()||!info.adapters.includes(settings.adapter))settings.adapter="";
  const name=info.name.split(/[ ._-]/)[0].slice(0,25);
  $("#user").textContent=info.name;
  $("#initial").textContent=name[0]?.toUpperCase()||"C";
@@ -91,6 +105,7 @@ async function request(kind,data,onEvent){
        const event=JSON.parse(line);
        if(event.error)throw Error(event.error);
        if(event.active)info.active=event.active;
+       if(kind==="unload" && event.done)info.active=null;
        onEvent(event);
      }
    }
@@ -118,6 +133,7 @@ function historyList(container,query=""){
  if(!container.childElementCount)container.append(node("div",query?"No matching chats":"No conversations yet","empty"));
 }
 function selectChat(chat){
+ closeHub();
  if(task?.kind==="chat")return;
  dialog.close();
  active=chat;log.replaceChildren();
@@ -156,7 +172,16 @@ function finish(body,m){
  const copy=node("button",null,"icon");copy.innerHTML=icon("copy");copy.title="Copy response";
  copy.onclick=async()=>{await navigator.clipboard.writeText(m.content);copy.innerHTML=icon("check");setTimeout(()=>copy.innerHTML=icon("copy"),1500);};
  tools.append(copy);
- if(m.stats)tools.append(m.stats.count+" tokens · "+m.stats.rate.toFixed(1)+" tok/s · "+m.stats.reused+" reused");
+ if(m.stats){
+   const s=m.stats,metrics=[s.count+" tokens",s.rate.toFixed(1)+" tok/s"];
+   if(Number.isFinite(s.decode)){
+     metrics[1]+=" overall";
+     metrics.push(s.decode.toFixed(1)+" tok/s decode");
+   }
+   if(Number.isFinite(s.first_ms))metrics.push(Math.round(s.first_ms)+" ms to first text");
+   metrics.push(s.reused+" reused");
+   tools.append(metrics.join(" · "));
+ }
  body.replaceChildren(rich(m.content),tools);
 }
 function clearAttachment(){attachment=null;$("#filebar").hidden=true;$("#file").value="";}
@@ -231,12 +256,27 @@ function row(...buttons){
  for(const [label,handler,primary] of buttons){
    const b=node("button",label,primary?"primary":"");b.onclick=()=>handler(b);bar.append(b);
  }
- content.append(bar);
+ content.append(bar);return bar;
 }
 function notify(text,error=false){feedback.textContent=text;feedback.className=error?"error":"";}
 function fail(err){notify(err.message,true);}
 function stats(data){
  const table=node("table");
+ if(data.gguf){
+   table.className="ggufStats";
+   const header=node("tr");
+   for(const label of ["Metric","First","Repeat"])header.append(node("th",label));
+   table.append(header);
+   for(const [label,key] of [["First text (ms)","first_ms"],["Overall (tok/s)","rate"],["Decode (tok/s)","decode"],["Generated tokens","count"],["Reused tokens","reused"]]){
+     const tr=node("tr");tr.append(node("td",label));
+     for(const result of data.gguf){
+       const value=result[key];
+       tr.append(node("td",Number.isFinite(value)?value.toFixed(key==="count"||key==="reused"?0:1):"—"));
+     }
+     table.append(tr);
+   }
+   feedback.replaceChildren(table);return;
+ }
  for(const cells of [["Test","First token","Tokens/s","KV MiB"],...[["Baseline","dynamic"],["Cold","cold"],["Repeat","shared_prefix"]].map(([name,key])=>{
    const r=data[key];return [name,r.median_first_token_ms.toFixed(1)+" ms",r.overall_tokens_per_second.toFixed(1),(r.kv_buffer_bytes/1048576).toFixed(2)];
  })]){
@@ -246,21 +286,65 @@ function stats(data){
 }
 async function job(kind,extra={}){
  if(task)return notify("Wait for the current task to finish.",true);
- const startPanel=panel;
+ const startPanel=panel,shared=sharedServer(info.active);
  try{
    await request(kind,extra,event=>{
      if(startPanel!==panel || !dialog.open)return;
      if(event.status)feedback.replaceChildren(node("span",event.status,"busy"));
-     if(event.folder)notify("Add model folders here and click Refresh: "+event.folder);
+     if(event.folder)notify("Add GGUF files or Safetensors folders here and click Refresh: "+event.folder);
      if(!event.done)return;
-     if(kind==="unload")notify("Model unloaded.");
-     if(kind==="load")notify("Ready on "+event.active[5].toUpperCase()+".");
+     if(kind==="unload")notify(shared?"Detached. The shared server is still running.":"Model unloaded.");
+     if(kind==="load")notify(sharedServer(event.active)?"Connected with the server’s existing settings.":
+       event.active[3]==="gguf"?"GGUF ready for chat.":"Ready on "+event.active[5].toUpperCase()+".");
      if(kind==="bench")stats(event.stats);
      if(kind==="train"){
        notify("Saved "+event.adapter+" · "+event.stats.steps+" steps · Final loss "+event.stats.epoch_loss.at(-1).toFixed(3)+". Select it in Models.");
      }
    });
  }catch(err){if(startPanel===panel)fail(err);}
+}
+function updateLoaded(){
+ const key=info.active,bar=$("#loadedModel");
+ const model=$("#modelChoice");
+ model.disabled=$("#adapter").disabled=!!task;
+ for(const button of $("#modelActions").children)button.disabled=!!task||!model.value;
+ bar.hidden=!key;
+ if(!key)return;
+ const gguf=key[3]==="gguf";
+ bar.querySelector("strong").textContent=gguf?ggufName(key[0]):key[0];
+ bar.querySelector("strong").hidden=gguf&&model.value===key[0];
+ bar.querySelector("small").textContent=gguf?"Connected · "+key[5]+(sharedServer(key)?"":" · "+key[2].toLocaleString("en")+" tokens"):
+   "In memory · "+key[5].toUpperCase();
+ const release=bar.querySelector("button");
+ release.textContent=sharedServer(key)?"Detach":"Unload";
+ release.disabled=!!task;
+}
+function modelPanel(){
+ row(["Browse Hugging Face Hub",()=>{dialog.close();openHub();}]);
+ const model=select("modelChoice","Local model",info.models.map(m=>[m,isGGUF(m)?"GGUF · "+ggufName(m):m]),settings.model);
+ const details=node("div");details.id="modelInfo";content.append(details);
+ const adapter=select("adapter","LoRA adapter",[["","None"],...info.adapters.map(a=>[a,a])],settings.adapter);
+ function describe(){
+   const name=model.value,gguf=isGGUF(name);
+   model.title=name;adapter.parentElement.hidden=gguf;details.hidden=!gguf;
+   if(!gguf)return;
+   const meta=info.gguf?.[name],summary=["GGUF",meta?.architecture];
+   if(meta?.size)summary.push(bytes(meta.size)+" on disk");
+   if(meta?.parts>1)summary.push(meta.parts+" parts");
+   details.replaceChildren(node("strong",ggufName(name)),node("small",summary.filter(Boolean).join(" · ")),
+     node("small","Use a pre-tuned GGUF for custom behavior. LoRA adapters require Safetensors."));
+ }
+ model.onchange=()=>{adapter.value="";notify("");describe();updateLoaded();};
+ describe();
+ const apply=()=>{
+   settings.model=model.value;settings.adapter=isGGUF()?"":adapter.value;save();display();
+ };
+ row(["Use in chat",()=>{apply();selectChat(null);}],["Load model",()=>{apply();job("load");},true]).id="modelActions";
+ const bar=node("div"),name=node("div"),release=node("button");
+ bar.id="loadedModel";name.append(node("small"),node("strong"));release.onclick=()=>job("unload");
+ bar.append(name,release);content.append(bar);updateLoaded();
+ content.append(node("p","Models load on first use. To add a model manually, copy its GGUF files or Safetensors folder into the models folder and refresh."));
+ row(["Open folder",()=>job("folder")],["Refresh",async()=>{await refresh();openPanel("models");}]);
 }
 function openPanel(kind){
  panel=kind;
@@ -278,24 +362,37 @@ function openPanel(kind){
    query.oninput=()=>historyList(results,query.value);query.oninput();
    content.append(query,results);
  }else if(kind==="models"){
-   const model=select("modelChoice","Local model",info.models.map(m=>[m,m]),settings.model);
-   const adapter=select("adapter","LoRA adapter",[["","None"],...info.adapters.map(a=>[a,a])],settings.adapter);
-   model.onchange=()=>{adapter.value="";};
-   const apply=()=>{settings.model=model.value;settings.adapter=adapter.value;save();display();};
-   content.append(node("p","Add a Llama, Qwen2 or Qwen3 Safetensors folder with a tokenizer to models, then refresh the list."));
-   row(["Open folder",()=>job("folder")],["Refresh",async()=>{await refresh();openPanel("models");}]);
-   content.append(node("p", info.active?"In memory: "+info.active[0]+" · "+info.active[5].toUpperCase():"Models also load automatically on first use."));
-   row(["Unload",()=>job("unload")],["Load model",()=>{if(!task&&model.value){apply();job("load");}},true]);
+   modelPanel();
  }else if(kind==="settings"){
-   const device=select("device","Device",[["auto","Auto · based on free VRAM"],["cpu","CPU"],["cuda","NVIDIA GPU · CUDA"]],settings.device);
-   const weights=select("weights","Model weights",[["auto","Automatic"],["fp32","FP32"],["nf4","4-bit NF4 · CUDA + bitsandbytes"],["int8","8-bit · CUDA + bitsandbytes"]],settings.weights);
-   const kv=select("kv","KV cache",[["native","Native precision"],["int8","INT8 · reduced memory"]],settings.kv);
+   let backend;
+   if(isGGUF()){
+     const mode=select("ggufMode","GGUF execution",[["auto","Auto · fit to available memory"],["hybrid","Hybrid · MoE experts on CPU"],["cpu","CPU only"]],settings.ggufMode);
+     const hint=node("p",null,"modeHint");content.append(hint);
+     const hints={
+       auto:"Auto reuses an idle local server for this model with its existing settings, including context. Otherwise, Cloudex fits layers to available memory.",
+       hybrid:"Keep expert weights in system RAM to reduce GPU memory use. Speed depends on CPU and memory bandwidth.",
+       cpu:"Run entirely on the CPU. The model and context need enough system RAM."
+     };
+     mode.onchange=()=>{hint.textContent=hints[mode.value];};mode.onchange();
+     const context=select("context","Context window",[2048,4096,8192,16384,32768].map(n=>[n,n.toLocaleString("en")+" tokens"]),settings.context);
+     backend=()=>({ggufMode:mode.value,context:+context.value});
+   }else{
+     const device=select("device","Device",[["auto","Auto · based on free VRAM"],["cpu","CPU"],["cuda","NVIDIA GPU · CUDA"]],settings.device);
+     const weights=select("weights","Model weights",[["auto","Automatic"],["fp32","FP32"],["nf4","4-bit NF4 · CUDA + bitsandbytes"],["int8","8-bit · CUDA + bitsandbytes"]],settings.weights);
+     const kv=select("kv","KV cache",[["native","Native precision"],["int8","INT8 · reduced memory"]],settings.kv);
+     backend=()=>({device:device.value,weights:weights.value,kv:kv.value});
+   }
    const tokens=select("tokens","Response limit",[64,128,256,512,1024,2048].map(n=>[n,n+" tokens"]),settings.tokens);
    const temperature=select("temperature","Temperature",[0,0.2,0.4,0.6,0.8,1].map(t=>[t,t===0?"0 · greedy":String(t)]),settings.temperature);
    row(["Save settings",()=>{
      if(task)return notify("Wait for the current task to finish.",true);
-     Object.assign(settings,{device:device.value,weights:weights.value,kv:kv.value,tokens:+tokens.value,temperature:+temperature.value});
+     Object.assign(settings,backend(),{tokens:+tokens.value,temperature:+temperature.value});
      display();save();dialog.close();
+   },true]);
+ }else if(kind==="tune" && isGGUF()){
+   content.append(node("p","GGUF models run in inference mode. Browse community fine-tunes on Hugging Face, or select a supported Safetensors model to train your own LoRA adapter."));
+   row(["Choose model",()=>openPanel("models")],["Browse GGUF",()=>{
+     dialog.close();closeHub();$("#hubFamily").value="gguf";$("#hubQuery").value="";openHub();
    },true]);
  }else if(kind==="tune"){
    content.append(node("p","Train a new LoRA adapter for "+(settings.model||"a selected model")+". Training unloads the current chat model."));
@@ -311,7 +408,8 @@ function openPanel(kind){
      await job("train",{data:await file.text(),name:name.value,epochs:+epochs.value,rank:+rank.value});
    },true]);
  }else if(kind==="bench"){
-   content.append(node("p","Compare standard Transformers caching, a cold run and a repeated prompt on "+(settings.model||"your model")+". Each path generates 16 tokens over three timed runs."));
+   content.append(node("p",isGGUF()?"Run the same prompt twice on "+ggufName(settings.model)+" with up to 16 tokens per run. Compare time to first visible text, generation speed and cache reuse.":
+     "Compare standard Transformers caching, a cold run and a repeated prompt on "+(settings.model||"your model")+". Each path generates 16 tokens over three timed runs."));
    const sample=node("textarea");sample.rows=4;sample.value="Explain why the sky appears blue during the day and red at sunset.";
    content.append(sample,node("p",""));
    row(["Run benchmark",()=>job("bench",{prompt:sample.value}),true]);

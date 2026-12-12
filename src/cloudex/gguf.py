@@ -1,0 +1,430 @@
+"""GGUF text inference with a local llama.cpp server. No torch imports required."""
+
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import psutil
+
+from .hub import GGUF_PART, gguf_keys, gguf_name
+
+HOST = "127.0.0.1"
+HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+ARCH = re.compile(rb"general\.architecture\x08\0\0\0(.)\0{7}([a-zA-Z0-9_.-]{1,64})", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    path: Path
+    size: int
+    parts: int
+    architecture: str
+
+
+def checkpoint(path):
+    """Keep snapshot filenames intact so llama.cpp can locate adjacent shards."""
+    path = Path(path).absolute()
+    part = GGUF_PART.fullmatch(path.name)
+    if not gguf_name(path.name) or (part and part[2] != "00001"):
+        raise ValueError("Choose a full GGUF text model or its first shard.")
+    count = int(part[3]) if part else 1
+    if not count:
+        raise ValueError("Invalid GGUF shard count.")
+    size = 0
+    architecture = ""
+    for i in range(1, count + 1):
+        file = path if i == 1 else path.with_name(f"{part[1]}-{i:05}-of-{part[3]}{path.suffix}")
+        with file.open("rb") as stream:
+            header = stream.read(8192 if i == 1 else 4)
+        if not header.startswith(b"GGUF"):
+            raise ValueError(f"Invalid GGUF file {file.name}.")
+        if i == 1 and (match := ARCH.search(header)):
+            architecture = match[2][: match[1][0]].decode("ascii")
+        size += file.stat().st_size
+    return Checkpoint(path, size, count, architecture)
+
+
+def catalog(root):
+    models = {}
+    for path, key in gguf_keys(root).items():
+        try:
+            models[key] = checkpoint(path)
+        except (OSError, ValueError):
+            continue
+    return models
+
+
+def binary():
+    custom = os.environ.get("CLOUDEX_LLAMA_SERVER")
+    unsloth = Path.home() / ".unsloth/llama.cpp/build/bin/Release/llama-server.exe"
+    if custom:
+        candidate = Path(custom).expanduser()
+        if not candidate.is_file():
+            raise ValueError("CLOUDEX_LLAMA_SERVER must point to a llama-server executable.")
+        return str(candidate.absolute())
+    if unsloth.is_file():
+        return str(unsloth)
+    server = shutil.which("llama-server")
+    if not server:
+        raise ValueError(
+            "Install a recent llama.cpp build with support for your architecture and set "
+            "CLOUDEX_LLAMA_SERVER to its llama-server executable. Then restart Cloudex."
+        )
+    return server
+
+
+def _option(args, *names, default=None):
+    for name in names:
+        if name in args:
+            return args[args.index(name) + 1]
+    return default
+
+
+def _matching_servers(path):
+    """Discover only explicit, local standalone servers with the very same weights."""
+    matches = []
+    for process in psutil.process_iter(["name"]):
+        if (process.info["name"] or "").lower() not in ("llama-server.exe", "llama-server"):
+            continue
+        try:
+            args = process.cmdline()
+            if _option(args, "--host") != HOST:
+                continue
+            model = _option(args, "-m", "--model")
+            if not model or not os.path.isabs(model) or not path.samefile(model):
+                continue
+            if any(s.startswith(("--lora", "--api-key", "--control-vector")) for s in args):
+                continue
+            port = int(_option(args, "--port", default="8080"))
+            cache = _option(args, "--moe-cache-mib", default="0")
+            if 0 < port <= 65535:
+                matches.append((int(cache) if cache.isdigit() else 0, port))
+        except (psutil.Error, OSError, IndexError, ValueError):
+            continue
+    return [port for _, port in sorted(matches, reverse=True)]
+
+
+def free_vram():
+    """Return free bytes on the least busy NVIDIA GPU, or None if unavailable."""
+    query = shutil.which("nvidia-smi")
+    if not query:
+        return None
+    try:
+        free = subprocess.run(
+            [query, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            creationflags=HIDDEN,
+            check=True,
+        ).stdout
+        return max(int(line) for line in free.splitlines()) * 1024**2
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+class GGUFEngine:
+    def __init__(self, model, mode="auto", context=4096):
+        if mode not in ("auto", "hybrid", "cpu"):
+            raise ValueError("Choose Auto, Hybrid or CPU for GGUF.")
+        if not 512 <= int(context) <= 131072:
+            raise ValueError("Choose a context between 512 and 131072 tokens.")
+        self.model = checkpoint(model)
+        self.mode = mode
+        self.placement = mode
+        self.inkling_bias = None
+        self.context = int(context)
+        self.process = None
+        self.port = None
+        self.token = None
+        self.label = ""
+        self.logs = deque(maxlen=16)
+
+    def close(self):
+        child, self.process = self.process, None
+        self.port = self.token = None
+        self.inkling_bias = None
+        self.label = ""
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    @contextmanager
+    def _request(self, endpoint, payload=None, timeout=2):
+        conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        try:
+            if payload is None:
+                conn.request("GET", endpoint, headers=headers)
+            else:
+                conn.request("POST", endpoint, json.dumps(payload), headers=headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                error = response.read(4096).decode("utf-8", "replace")
+                try:
+                    error = json.loads(error)["error"]["message"]
+                except (ValueError, KeyError, TypeError):
+                    pass
+                raise RuntimeError(f"llama.cpp HTTP {response.status} · {str(error)[:400]}")
+            with response:
+                yield response
+        finally:
+            conn.close()
+
+    def _json(self, path):
+        with self._request(path) as response:
+            return json.load(response)
+
+    def _reuse(self):
+        ports = _matching_servers(self.model.path)
+        for port in ports:
+            self.port = port
+            try:
+                props = self._json("/props")
+                if not self.model.path.samefile(props["model_path"]):
+                    continue
+                if any(slot.get("is_processing") is False for slot in self._json("/slots")):
+                    self.label = f"Shared · {port}"
+                    return True
+            except (
+                OSError,
+                http.client.HTTPException,
+                RuntimeError,
+                KeyError,
+                ValueError,
+                TypeError,
+            ):
+                continue
+        self.port = None
+        if ports:
+            raise RuntimeError(
+                "The existing server for this model is busy or unavailable. Retry when idle."
+            )
+        return False
+
+    def _command(self, executable, help_text):
+        cmd = [
+            executable,
+            "--host",
+            HOST,
+            "--port",
+            str(self.port),
+            "--api-key",
+            self.token,
+            "-m",
+            str(self.model.path),
+            "--parallel",
+            "1",
+            "--jinja",
+            "--no-webui",
+            "--offline",
+            "--no-warmup",
+            "-c",
+            str(self.context),
+            "-b",
+            "256",
+            "-ub",
+            "128",
+            "-t",
+            str(psutil.cpu_count(logical=False) or 4),
+        ]
+        if "--cache-ram" in help_text:
+            cmd.extend(["--cache-ram", "0"])
+        if self.placement == "cpu":
+            cmd.extend(["-ngl", "0", "--device", "none"])
+            if "--fit " in help_text:
+                cmd.extend(["--fit", "off"])
+        else:
+            cmd.extend(["--flash-attn", "on", "-ctk", "q8_0", "-ctv", "q8_0"])
+            if "--fit-target" in help_text:
+                cmd.extend(["--fit", "on", "--fit-target", "768"])
+            if self.mode == "hybrid":
+                cmd.append("--cpu-moe")
+            if "--moe-cache-mib" in help_text:
+                cmd.extend(["--moe-cache-mib", "auto"])
+        return cmd
+
+    def _read_logs(self, stream):
+        with stream:
+            for line in stream:
+                self.logs.append(line.strip()[:500])
+
+    def start(self, send):
+        if self.process is not None:
+            if self.process.poll() is None:
+                return
+            self.close()
+        if self.mode == "auto" and self._reuse():
+            send(status=f"Using local llama.cpp on port {self.port}")
+            return
+        executable = binary()
+        free = free_vram() if self.mode == "auto" else None
+        self.placement = "cpu" if free is not None and free < 1536 * 1024**2 else self.mode
+        if self.placement != self.mode:
+            send(status="Starting on CPU · low free VRAM")
+        else:
+            send(status="Starting llama.cpp · " + self.placement.upper())
+        env = os.environ.copy()
+        if self.placement == "cpu":
+            env["CUDA_VISIBLE_DEVICES"] = ""
+        help_text = subprocess.run(
+            [executable, "--help"],
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=HIDDEN,
+            check=True,
+        ).stdout
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            self.port = sock.getsockname()[1]
+        self.token = secrets.token_urlsafe(32)
+        self.logs.clear()
+        try:
+            self.process = subprocess.Popen(
+                self._command(executable, help_text),
+                env=env,
+                creationflags=HIDDEN,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                encoding="utf-8",
+                errors="replace",
+            )
+            reader = threading.Thread(
+                target=self._read_logs, args=(self.process.stdout,), daemon=True
+            )
+            reader.start()
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    reader.join(timeout=1)
+                    lines = [s for s in self.logs if "error" in s.lower() or "fail" in s.lower()]
+                    detail = " ".join((lines or list(self.logs))[:3]).replace(self.token, "***")
+                    raise RuntimeError("llama.cpp could not load this GGUF. " + detail[:450])
+                try:
+                    if self._json("/health").get("status") == "ok":
+                        self.label = self.placement.upper()
+                        return
+                except (OSError, RuntimeError, http.client.HTTPException):
+                    pass
+                time.sleep(0.25)
+            raise RuntimeError("Timed out loading GGUF. Try a smaller quantization or context.")
+        except BaseException:
+            self.close()
+            raise
+
+    def chat(self, messages, tokens, temperature, send):
+        if not messages or any(
+            not isinstance(m, dict)
+            or m.get("role") not in ("user", "system", "assistant")
+            or not isinstance(m.get("content"), str)
+            for m in messages
+        ):
+            raise ValueError("Invalid chat messages.")
+        if not 0 <= float(temperature) <= 5:
+            raise ValueError("Invalid temperature.")
+        # Recheck the exact file and slot on each turn, including long-lived CLI chats.
+        if self.process is not None and self.process.poll() is not None:
+            raise RuntimeError("Local llama.cpp stopped. Load the model again.")
+        if self.process is None and not self._reuse():
+            raise RuntimeError("Shared server stopped. Load the model again.")
+        payload = {
+            "messages": messages,
+            "temperature": float(temperature),
+            "stream": True,
+            "max_tokens": max(1, min(8192, int(tokens))),
+            "cache_prompt": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": False},
+            "reasoning_budget": 0,
+        }
+        if self.model.architecture.startswith("inkling"):
+            payload["chat_template_kwargs"]["reasoning_effort"] = 0.0
+            # Some fine-tunes still open a thinking block at zero effort. Ask the
+            # model's own tokenizer for the delimiter instead of assuming a fixed ID.
+            if self.inkling_bias is None:
+                special = {
+                    "content": "<|content_thinking|>",
+                    "add_special": False,
+                    "parse_special": True,
+                }
+                try:
+                    with self._request("/tokenize", special, timeout=15) as response:
+                        ids = json.load(response)["tokens"]
+                except (OSError, RuntimeError, KeyError, ValueError, http.client.HTTPException):
+                    ids = []
+                self.inkling_bias = {str(ids[0]): -100} if len(ids) == 1 else {}
+            if self.inkling_bias:
+                payload["logit_bias"] = self.inkling_bias
+        start = time.perf_counter()
+        first = None
+        answer = ""
+        timings = {}
+        count = 0
+        complete = False
+        try:
+            with self._request("/v1/chat/completions", payload, timeout=300) as response:
+                for raw in response:
+                    if not raw.startswith(b"data:"):
+                        continue
+                    data = raw[5:].strip()
+                    if data == b"[DONE]":
+                        complete = True
+                        break
+                    event = json.loads(data)
+                    if event.get("error"):
+                        raise RuntimeError(str(event["error"])[:400])
+                    timings.update(event.get("timings") or {})
+                    usage = event.get("usage") or {}
+                    count = usage.get("completion_tokens", count)
+                    for choice in event.get("choices", []):
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            if first is None:
+                                first = time.perf_counter()
+                            answer += text
+                            send(answer=answer)
+        except (OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(f"Local llama.cpp stream interrupted. {exc}") from exc
+        elapsed = time.perf_counter() - start
+        if not complete:
+            raise RuntimeError("llama.cpp ended the response early.")
+        if first is None:
+            raise RuntimeError("No visible text generated. Increase the response limit.")
+        count = timings.get("predicted_n") or count
+        return answer, {
+            "count": count,
+            "rate": count / elapsed,
+            "reused": timings.get("cache_n", 0),
+            "first_ms": (first - start) * 1000,
+            "decode": timings.get("predicted_per_second") or 0,
+        }
+
+    def bench(self, prompt, send):
+        samples = []
+        for name in ("First pass", "Repeated prompt"):
+            send(status=name)
+            _, stats = self.chat([{"role": "user", "content": prompt}], 16, 0, lambda **_: None)
+            samples.append(stats)
+        return {"gguf": samples}

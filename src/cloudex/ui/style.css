@@ -100,7 +100,22 @@ h2{font-size:23px;letter-spacing:-.8px;margin:0}
 dialog label{display:block;margin-bottom:15px;font-weight:600;font-size:13px}
 dialog input,dialog select,dialog textarea{background:#f8faff;border:1px solid #dce4ef;outline-color:#619aff;border-radius:10px;padding:11px 12px;width:100%;margin-top:6px;font-size:14px;font-weight:400}
 dialog textarea{resize:vertical;min-height:80px}
-dialog p,#feedback{color:var(--muted);font-size:14px;line-height:1.55}
+dialog p,#feedback{color:var(--muted);font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+dialog label[hidden]{display:none}
+dialog .row+label{margin-top:16px}
+dialog .modeHint{font-size:13px;margin:-8px 0 16px}
+#modelChoice{text-overflow:ellipsis}
+#modelInfo,#loadedModel{font-size:13px;line-height:1.48;overflow-wrap:anywhere;padding:12px 14px;border-radius:12px}
+#modelInfo{margin:-6px 0 15px;background:#f2f7ff}
+#modelInfo small:first-of-type,#loadedModel small{font-weight:600;color:#225dc6}
+#modelInfo small:last-child{margin-top:6px}
+#loadedModel:not([hidden]){display:flex;align-items:center;gap:12px;border:1px solid var(--line);margin-top:14px}
+#loadedModel small{margin:0 0 2px;color:#087b60}
+#loadedModel button{margin-left:auto;padding:8px;color:#275fb8;flex:none;font-weight:600}
+.ggufStats{font-variant-numeric:tabular-nums;border-spacing:0 4px}
+.ggufStats th,.ggufStats td{padding:2px}
+.ggufStats th{color:#2656a5}
+.ggufStats :is(th,td):not(:first-child){text-align:right}
 #feedback:not(:empty){padding:12px;background:#f3f7ff;border-radius:12px;margin-top:14px}
 #feedback.error{color:#aa3229;background:#fff1ef}
 .row{display:flex;gap:10px;align-items:center}
@@ -122,6 +137,7 @@ header{padding:0 10px;gap:5px;height:58px}
 #status{font-size:12px;padding:6px 8px}
 #model{padding-left:2px;font-size:13px}
 #model b{font-size:13px}
+dialog{padding:20px}
 #center{width:calc(100% - 28px);transform:none}
 #welcome img{width:65px}
 h1{font-size:30px;margin:12px 0 26px}

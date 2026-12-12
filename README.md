@@ -1,8 +1,13 @@
 ![Cloudex — local inference and fine-tuning](assets/cloudex.svg)
 
-Cloudex runs local Llama, Qwen2 and Qwen3 text checkpoints on a CPU or one NVIDIA GPU. Keep a session open to reuse work between turns, fit a LoRA adapter on your own examples, and measure the effect on your workload.
+Cloudex runs language models locally with streaming chat, a live Hugging Face browser, performance measurements and LoRA training.
 
-**Scope** · Single sequence, dense full-attention models, Hugging Face Safetensors directories with a tokenizer. No hosted endpoint, remote model code or automatic model downloads. GGUF, sliding windows, multimodal models, MoE and prequantized checkpoints are outside this version.
+| Checkpoint | Runtime | Capabilities |
+| --- | --- | --- |
+| GGUF, including split files | Local llama.cpp server | Text inference for supported dense and mixture-of-experts architectures, including community fine-tunes. Tested with Qwen4 35B A3B and Inkling 2 Mini. |
+| Floating-point Safetensors directory | Native PyTorch engine | Dense full-attention Llama, Qwen2 and Qwen3 text inference, LoRA training and adapter loading. |
+
+Both paths use local weights. A GGUF must contain a complete model with a compatible chat template. Separate LoRA files, image projectors and draft heads are excluded from the GGUF picker.
 
 ## Cloudex Studio
 
@@ -10,12 +15,47 @@ On Windows, open **Cloudex** from the desktop or Start menu after installing its
 
 For a fresh checkout, install the dependencies into a virtual environment named `.venv` using the steps below. Run `.\Install-Shortcut.ps1` in PowerShell from the repository root. You can also run `cloudex-studio` in the activated environment.
 
-- **Models** lists each Safetensors checkpoint in its own subdirectory under `models/`. Use Refresh after adding a directory. The first message loads the selected model. Unload releases it.
-- **Settings** controls the device, weight precision, KV cache, response limit and sampling temperature. Auto uses a free-memory estimate to select CUDA or CPU. Choose CPU manually if the GPU runs out of memory.
-- **Fine-tuning** accepts a local prompt/completion JSONL file up to 6 MB. Select the resulting adapter under Models. The Benchmarks panel compares three decoding paths against the same prompt.
-- **Privacy**. Studio listens on `127.0.0.1:47831`. It stores chats and attached text in local browser storage, including in the dedicated Windows browser profile under `%LOCALAPPDATA%\Cloudex\Browser`. Delete a chat with the × beside its title. Use a trusted PC and keep the port local.
+- **Models** lists Safetensors folders and GGUF files under `models/` plus GGUFs from your Hugging Face cache. Select **Use in chat** to load on first use or **Load model** to prepare it immediately. Select **Detach** to leave a shared server running or **Unload** to release a Cloudex model.
+- **Inference settings** includes device and memory controls for the selected format, a response limit and temperature. Native Auto estimates free VRAM before choosing CUDA or CPU.
+- **Fine-tuning** accepts a local prompt/completion JSONL file up to 6 MB for supported Safetensors models. Select the new adapter under **Models**.
+- **Benchmarks** measures the selected runtime. Compare runs on your own hardware with a representative prompt.
+- **Privacy** · Studio listens on `127.0.0.1:47831`. It stores chats and attached text in local browser storage, including in the dedicated Windows profile under `%LOCALAPPDATA%\Cloudex\Browser`. Delete a chat with the × beside its title. Use a trusted PC and keep the port local.
 
-## First run
+### GGUF and mixture of experts
+
+For new servers, install a [llama.cpp build](https://github.com/ggml-org/llama.cpp/releases) that supports your hardware, model architecture, tokenizer and quantization. Set `CLOUDEX_LLAMA_SERVER` to the full executable path before launching Studio or put `llama-server` on PATH. On Windows, Cloudex also checks the Unsloth build at `%USERPROFILE%\.unsloth\llama.cpp\build\bin\Release\llama-server.exe` before PATH. The runtime and model files are separate downloads.
+
+1. Open **Model Hub** and choose a shortcut or the **GGUF · llama.cpp** filter. Try [Qwen4 35B A3B](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) or [Inkling 2 Mini](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF). Search by publisher or repository for other families and merged fine-tunes. Labels such as *uncensored* and *abliterated* come from publishers and do not guarantee behavior.
+2. Review the model card, license, quantization, total size and part count. Choose **Download** and then **Start chat**. Already installed variants appear first. For a manual import, place all shards in one folder under `models/`, preserving filenames, and refresh **Models**.
+3. Start with **Auto**. The number of active experts affects computation per token. All weights still need disk space and the working set can exceed available RAM and VRAM. A smaller quantization and shorter context can help avoid paging. Check answer quality after changing precision.
+
+| GGUF execution | Behavior |
+| --- | --- |
+| Auto | Reuses an idle local llama-server for the exact file when available, preferring larger configured expert caches. Otherwise starts an offline server with automatic placement. Falls back to CPU when nvidia-smi reports under 1,536 MiB free on every GPU. |
+| Hybrid | Starts a separate server with expert weights on CPU and other layers eligible for GPU offload. |
+| CPU only | Starts a separate server with accelerator offload disabled. |
+
+Shared servers must declare `--host 127.0.0.1`, use an absolute model path and expose matching `/props` and idle `/slots`. Cloudex sends your chat to that local process, which retains its own context, logging and caching settings. Busy matches cause a retry message. A shared process stays running when Cloudex exits.
+
+New servers use a private loopback port, a temporary API key and one slot. Studio starts at 2,048 tokens to reduce memory pressure. The CLI defaults to 4,096 tokens. GPU modes request Flash Attention and Q8 KV storage, with a 768 MiB fit margin and automatic MoE cache sizing where supported. Inkling uses zero thinking effort and discourages the thinking delimiter when the tokenizer identifies it, favoring shorter responses. This can trade reasoning quality for lower latency.
+
+```sh
+cloudex run ./models/tuned.gguf "Explain cirrus clouds" --tokens 128
+cloudex chat ./models/moe-00001-of-00002.gguf --device hybrid --context 4096
+cloudex bench ./models/tuned.gguf "Explain why the sky is blue" --device auto
+```
+
+GGUF benchmarks run the same prompt twice with greedy decoding and up to 16 generated tokens each time. The first pass may already have a cached prefix. The report separates first visible text latency, overall throughput, server decode speed and reused prompt tokens. Timing starts after loading the model. The server's generated token count may include control and reasoning tokens.
+
+### Live Hugging Face Model Hub
+
+Studio searches public [Hugging Face](https://huggingface.co/models) repositories through the [Hub API](https://huggingface.co/docs/hub/api). The default filter covers native families. **All text Safetensors** includes view-only results from other architectures. Choose **GGUF · llama.cpp** to browse quantized models independently of those families.
+
+Cloudex pins the revision, checks hashes and moves verified files under `models/`. Only the selected GGUF variant and its required shards are downloaded. The catalog also reads snapshots in `HF_HUB_CACHE` or the default Hugging Face cache. Cancellation discards staging files. Existing model directories are preserved.
+
+Search terms, filters and selected repository requests go to Hugging Face and its download service. Prompts, attachments and chat history stay local. Hub downloads require public, ungated files. Native downloads need standard floating-point Safetensors with `config.json` and `tokenizer.json`. Cloudex does not run Python code from model repositories.
+
+## Python installation and native first run
 
 Use Python 3.11 in a virtual environment. Install [PyTorch](https://pytorch.org/get-started/locally/) for your hardware first, then run these commands from the repository root. Replace `./models/local` with a local checkpoint directory containing `config.json`, tokenizer files and weights.
 
@@ -27,7 +67,7 @@ cloudex chat ./models/local
 
 Chat uses the tokenizer's chat template. Type `/clear` to release the session cache or `/quit` to leave. For a single instruction, use `cloudex run ./models/local "Explain cirrus clouds" --chat-template`. For sampling, add `--temperature 0.7 --top-k 40`. The default is greedy decoding.
 
-## Where the work goes
+## Native engine controls
 
 | Control | What changes | Tradeoff |
 | --- | --- | --- |
@@ -54,7 +94,7 @@ engine.reset()
 
 Use one engine per trust boundary. The engine retains the last sequence and its largest buffers in memory until reset. Reset after changing weights or adapters. The token budget includes all prompt tokens and must fit the model context.
 
-## Measure it
+## Native benchmarks
 
 ```sh
 cloudex bench ./models/local - --tokens 64 --repeats 5 < prompt.txt
@@ -81,7 +121,7 @@ Run `python examples/microbench.py` to repeat a quick check without external wei
 
 Repeating the prompt skipped 2,047 token positions. All three paths generated the same token IDs. A separate INT8 run reduced persistent KV storage from 12,773,376 to 3,392,928 bytes (73.4% below FP32) with 29.1 tokens/s cold and 56.3 tokens/s on repeat. These numbers describe a synthetic CPU workload. They do not measure peak GPU memory or predict a trained model's output quality.
 
-## Train an adapter
+## Train a Safetensors adapter
 
 The example data demonstrates the format. For useful adaptation, supply your own UTF-8 JSONL with one prompt and completion per row. Include any leading whitespace required in the answer. The trainer encodes the prompt and completion separately, masks the prompt in the loss, and appends EOS when available. It rejects overlength rows instead of truncating answers.
 
@@ -108,7 +148,7 @@ python -m pytest -q
 ruff check src tests
 ```
 
-Tests construct tiny random checkpoints locally. They cover prefix branching, draft verification, numerical error in INT8 storage, reference comparisons, CLI benchmarking, training and adapter reload. The Transformers dependency is constrained to 5.17.x because the engine integrates with its [cache interface](https://huggingface.co/docs/transformers/en/kv_cache). See also [bitsandbytes quantization](https://huggingface.co/docs/transformers/en/quantization/bitsandbytes) and [PEFT quantized training](https://huggingface.co/docs/peft/en/developer_guides/quantization).
+Tests construct tiny random checkpoints locally and simulate the Hub and llama.cpp server. They cover prefix branching, draft verification, numerical error in INT8 storage, reference comparisons, CLI benchmarking, training and adapter reload. The Transformers dependency is constrained to 5.17.x because the engine integrates with its [cache interface](https://huggingface.co/docs/transformers/en/kv_cache). See also [bitsandbytes quantization](https://huggingface.co/docs/transformers/en/quantization/bitsandbytes) and [PEFT quantized training](https://huggingface.co/docs/peft/en/developer_guides/quantization).
 
 ## License
 

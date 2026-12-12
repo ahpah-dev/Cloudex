@@ -1,0 +1,235 @@
+"""Exercise the real HTTP and Studio integration without model downloads or GPUs."""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+
+from cloudex import gguf, studio
+
+
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setattr(studio, "ROOT", tmp_path)
+    path = tmp_path / "models" / "local" / "tuned.gguf"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"GGUF...general.architecture\x08\0\0\0\x0d" + bytes(7) + b"inkling2_loop")
+    return path
+
+
+def test_catalog_only_complete_sets(tmp_path, local):
+    folder = tmp_path / "hub/models--brand--moe/snapshots/abc/Q3"
+    folder.mkdir(parents=True)
+    first = folder / "model-00001-of-00002.gguf"
+    second = folder / "model-00002-of-00002.gguf"
+    first.write_bytes(b"GGUF1234")
+    (folder / "mmproj-f16.gguf").write_bytes(b"GGUF")
+    (folder / "empty.gguf").write_bytes(b"")
+    assert list(gguf.catalog(tmp_path)) == ["GGUF · tuned.gguf"]
+    second.write_bytes(b"GGUF12345")
+    assets = gguf.catalog(tmp_path)
+    assert assets["GGUF · tuned.gguf"].architecture == "inkling2_loop"
+    assert assets["GGUF · " + first.name] == gguf.Checkpoint(first, 17, 2, "")
+    assert len(assets) == 2
+    with pytest.raises(ValueError, match="first shard"):
+        gguf.GGUFEngine(second)
+
+
+def test_discovery_ranks_local_matches(monkeypatch, local):
+    def proc(port, cache, extra=(), host="127.0.0.1", model=local):
+        return SimpleNamespace(
+            info={"name": "llama-server.exe"},
+            cmdline=lambda: [
+                "llama-server",
+                "--host",
+                host,
+                "--port",
+                str(port),
+                "-m",
+                str(model),
+                "--moe-cache-mib",
+                str(cache),
+                *extra,
+            ],
+        )
+
+    processes = [
+        proc(1, 300),
+        proc(2, 900),
+        proc(3, 600, host="0.0.0.0"),
+        proc(4, 999, ["--lora", "tuned"]),
+        proc(5, 220, ["--api-key-file", "private"]),
+        proc(6, 222, model=local.parent / "missing.gguf"),
+    ]
+    monkeypatch.setattr(gguf.psutil, "process_iter", lambda _: processes)
+    assert gguf._matching_servers(local) == [2, 1]
+
+
+class LocalServer(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        result = {
+            "/props": {"model_path": str(self.server.model)},
+            "/slots": [{"is_processing": self.server.busy}],
+        }[self.path]
+        self.wfile.write(json.dumps(result).encode())
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append((self.path, body))
+        self.send_response(200)
+        self.end_headers()
+        if self.path == "/tokenize":
+            self.wfile.write(b'{"tokens":[6789]}')
+            return
+        events = [
+            {"choices": [{"delta": {"reasoning_content": "hidden"}}]},
+            {"choices": [{"delta": {"content": "Blue"}}]},
+            {"choices": [{"delta": {"content": " skies"}}]},
+            {
+                "choices": [],
+                "usage": {"completion_tokens": 3},
+                "timings": {"cache_n": 17, "predicted_per_second": 8.4},
+            },
+        ]
+        for event in events:
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+        if not self.server.truncate:
+            self.wfile.write(b"data: [DONE]\n\n")
+
+
+@pytest.fixture
+def server(monkeypatch, local):
+    with ThreadingHTTPServer(("127.0.0.1", 0), LocalServer) as httpd:
+        httpd.model = local
+        httpd.requests = []
+        httpd.busy = httpd.truncate = False
+        monkeypatch.setattr(gguf, "_matching_servers", lambda _: [httpd.server_port])
+        monkeypatch.setattr(gguf, "binary", lambda: pytest.fail("Started a duplicate server"))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield httpd
+        finally:
+            httpd.shutdown()
+            thread.join()
+
+
+def test_studio_stream_bench_and_detach(server):
+    runtime = studio.Runtime()
+    args = {
+        "model": "GGUF · tuned.gguf",
+        "messages": [{"role": "user", "content": "sky"}],
+        "temperature": 0.0,
+        "tokens": 16,
+    }
+    events = []
+
+    def emit(**data):
+        events.append(data)
+
+    runtime.run("load", args, emit)
+    assert runtime.info()["active"][5] == f"Shared · {server.server_port}"
+    runtime.run("chat", args, emit)
+    assert [e["answer"] for e in events if "answer" in e] == ["Blue", "Blue skies", "Blue skies"]
+    stats = events[-1]["stats"]
+    assert stats["reused"] == 17 and stats["count"] == 3 and stats["decode"] == 8.4
+    assert server.requests[1][1]["logit_bias"] == {"6789": -100}
+    runtime.run("bench", {**args, "prompt": "sky"}, emit)
+    assert len(events[-1]["stats"]["gguf"]) == 2
+    assert [path for path, _ in server.requests] == ["/tokenize"] + ["/v1/chat/completions"] * 3
+    with pytest.raises(ValueError, match="Safetensors"):
+        runtime.run("train", args, emit)
+    runtime.run("unload", {}, emit)
+    assert not runtime.info()["active"]
+    runtime.run("load", args, emit)
+    runtime.release()
+
+
+def test_busy_or_wrong_model_no_duplicate(server, local):
+    engine = gguf.GGUFEngine(local)
+    server.busy = True
+    with pytest.raises(RuntimeError, match="busy"):
+        engine.start(print)
+    server.busy = False
+    server.model = local.parent / "other.gguf"
+    server.model.write_bytes(b"GGUF")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        engine.start(print)
+    assert not server.requests
+
+
+def test_disconnect_no_partial_success(server, local):
+    engine = gguf.GGUFEngine(local)
+    server.truncate = True
+    engine.start(lambda **_: None)
+    with pytest.raises(RuntimeError, match="ended"):
+        engine.chat([{"role": "user", "content": "hello"}], 4, 0, lambda **_: None)
+
+
+def test_launch_modes_and_unload(local, monkeypatch):
+    help_text = "--moe-cache-mib --fit-target --fit on --cache-ram"
+    server = gguf.GGUFEngine(local, "hybrid")
+    args = server._command("llama-server", help_text)
+    assert "--cpu-moe" in args and "--moe-cache-mib" in args
+    assert "--moe-cache-mib" not in server._command("llama-server", "")
+    server = gguf.GGUFEngine(local, "cpu")
+    args = server._command("llama-server", help_text)
+    assert args[args.index("-ngl") + 1] == "0"
+    assert "--moe-cache-mib" not in args
+    calls = []
+    server.process = SimpleNamespace(
+        poll=lambda: None,
+        terminate=lambda: calls.append("stop"),
+        wait=lambda timeout: calls.append("wait"),
+    )
+    server.close()
+    server.close()
+    assert calls == ["stop", "wait"]
+
+
+@pytest.mark.parametrize(("free", "expected"), [(250, "CPU"), (5000, "AUTO"), (None, "AUTO")])
+def test_auto_placement_and_child_cleanup(local, monkeypatch, free, expected):
+    import io
+
+    launched = []
+    stopped = []
+
+    def launch(command, **kwargs):
+        launched.append((command, kwargs))
+        return SimpleNamespace(
+            poll=lambda: None,
+            stdout=io.StringIO("started\n"),
+            terminate=lambda: stopped.append("terminated"),
+            wait=lambda timeout: None,
+        )
+
+    monkeypatch.setattr(gguf, "_matching_servers", lambda _: [])
+    monkeypatch.setattr(gguf, "binary", lambda: "llama-server")
+    monkeypatch.setattr(gguf, "free_vram", lambda: free * 1024**2 if free is not None else None)
+    monkeypatch.setattr(
+        gguf.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(stdout="--fit-target --moe-cache-mib"),
+    )
+    monkeypatch.setattr(gguf.subprocess, "Popen", launch)
+    monkeypatch.setattr(gguf.GGUFEngine, "_json", lambda *a: {"status": "ok"})
+    engine = gguf.GGUFEngine(local)
+    engine.start(lambda **_: None)
+    engine.start(lambda **_: None)
+    assert engine.label == expected
+    assert len(launched) == 1
+    command, options = launched[0]
+    assert command[command.index("--host") + 1] == "127.0.0.1"
+    assert "--api-key" in command and "--offline" in command
+    if expected == "CPU":
+        assert options["env"]["CUDA_VISIBLE_DEVICES"] == ""
+        assert "--moe-cache-mib" not in command
+    else:
+        assert "--moe-cache-mib" in command and "q8_0" in command
+    engine.close()
+    assert stopped == ["terminated"]

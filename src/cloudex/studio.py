@@ -16,10 +16,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 
+import psutil
+
+from cloudex.gguf import GGUFEngine, catalog, free_vram
+
 ROOT = Path.cwd()
 UI = Path(__file__).with_name("ui")
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/hub.js": ("hub.js", "text/javascript; charset=utf-8"),
+    "/hub.css": ("hub.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/sky.png": ("sky.png", "image/png"),
@@ -55,12 +61,17 @@ def choose_device(choice, model):
 
 class Runtime:
     def __init__(self):
+        from cloudex.hub import Hub
+
+        self.hub = Hub(ROOT)
         self.lock = threading.Lock()
         self.engine = None
         self.key = None
         self.last_seen = time.monotonic()
 
     def release(self):
+        if isinstance(self.engine, GGUFEngine):
+            self.engine.close()
         self.key = self.engine = None
         gc.collect()
         if "torch" in sys.modules:
@@ -70,16 +81,27 @@ class Runtime:
                 torch.cuda.empty_cache()
 
     def info(self):
+        ggufs = catalog(ROOT)
         return {
             "app": "Cloudex",
             "name": getpass.getuser(),
-            "models": list(folders("models")),
+            "models": [*folders("models"), *ggufs],
+            "gguf": {
+                key: {"size": model.size, "parts": model.parts, "architecture": model.architecture}
+                for key, model in ggufs.items()
+            },
             "adapters": list(folders("adapters")),
             "active": self.key,
             "busy": self.lock.locked(),
         }
 
     def run(self, action, args, send):
+        if action == "hub":
+            result = self.hub.handle(args["action"], args)
+            if args["action"] == "inspect" and args.get("format") == "gguf":
+                result.update(ram=psutil.virtual_memory().available, vram=free_vram())
+            send(**result)
+            return
         if action == "folder":
             directory = ROOT / "models"
             directory.mkdir(exist_ok=True)
@@ -93,6 +115,9 @@ class Runtime:
             if action == "unload":
                 self.release()
                 send(done=True)
+                return
+            if gguf := catalog(ROOT).get(args.get("model")):
+                self.run_gguf(action, args, gguf, send)
                 return
             model = folders("models").get(args.get("model"))
             if not model:
@@ -180,6 +205,41 @@ class Runtime:
         finally:
             self.lock.release()
 
+    def run_gguf(self, action, args, model, send):
+        if action == "train" or args.get("adapter"):
+            raise ValueError(
+                "Choose a pre-tuned GGUF for inference. LoRA training and adapters require "
+                "a supported Safetensors model."
+            )
+        mode = args.get("ggufMode", "auto")
+        context = int(args.get("context", 2048))
+        key = [args["model"], mode, context, "gguf", ""]
+        if not (
+            isinstance(self.engine, GGUFEngine)
+            and self.key[:5] == key
+            and self.engine.model == model
+        ):
+            self.release()
+            self.engine = GGUFEngine(model.path, mode, context)
+        try:
+            self.engine.start(send)
+        except BaseException:
+            self.release()
+            raise
+        self.key = [*key, self.engine.label]
+        if action == "load":
+            send(done=True, active=self.key)
+        elif action == "bench":
+            send(status="Preparing GGUF benchmark", active=self.key)
+            send(done=True, stats=self.engine.bench(args["prompt"], send))
+        else:
+            send(status="Generating", active=self.key)
+            answer, stats = self.engine.chat(
+                args["messages"], min(2048, int(args["tokens"])), float(args["temperature"]), send
+            )
+            self.key[-1] = self.engine.label
+            send(done=True, active=self.key, answer=answer, stats=stats)
+
     def train(self, args, model, device, weights, send):
         from cloudex.tune import train
 
@@ -241,7 +301,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed() or self.headers.get("X-Cloudex") != "1":
             return self.send_error(403)
-        if self.path not in ("/chat", "/train", "/bench", "/load", "/unload", "/folder"):
+        if self.path not in ("/chat", "/hub", "/train", "/bench", "/load", "/unload", "/folder"):
             return self.send_error(404)
         size = self.headers.get("Content-Length", "")
         if not size.isdigit() or len(size) > 9 or int(size) > MAX_BODY:
@@ -251,10 +311,13 @@ class Handler(BaseHTTPRequestHandler):
             self.server.runtime.run(
                 self.path[1:], json.loads(self.rfile.read(int(size))), self.emit
             )
-        except (ConnectionError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as exc:  # noqa: BLE001 - report backend failures to the desktop client
-            self.emit(error=str(exc)[:600] or type(exc).__name__)
+            try:
+                self.emit(error=str(exc)[:600] or type(exc).__name__)
+            except ConnectionError:
+                return
         finally:
             self.server.runtime.last_seen = time.monotonic()
 
@@ -290,6 +353,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=47831)
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument(
+        "--background", action="store_true", help="Serve without opening a window until idle"
+    )
     options = parser.parse_args()
     url = f"http://127.0.0.1:{options.port}"
     os.environ.setdefault("OMP_NUM_THREADS", str(min(6, os.cpu_count() or 1)))
@@ -301,21 +367,25 @@ def main():
         with urlopen(url + "/info", timeout=3) as reply:
             if json.load(reply).get("app") != "Cloudex":
                 raise RuntimeError("Cloudex port already in use")
-        if not options.headless:
+        if not options.headless and not options.background:
             open_app(url)
         return
     with server:
         server.runtime = Runtime()
         server.timeout = 2
-        window = None if options.headless else open_app(url)
+        window = None if options.headless or options.background else open_app(url)
         print(url, flush=True)
-        while (
-            options.headless
-            or (window is not None and window.poll() is None)
-            or server.runtime.lock.locked()
-            or time.monotonic() - server.runtime.last_seen < 180
-        ):
-            server.handle_request()
+        try:
+            while (
+                options.headless
+                or (window is not None and window.poll() is None)
+                or server.runtime.lock.locked()
+                or server.runtime.hub.status()["state"] == "running"
+                or time.monotonic() - server.runtime.last_seen < 180
+            ):
+                server.handle_request()
+        finally:
+            server.runtime.release()
 
 
 if __name__ == "__main__":

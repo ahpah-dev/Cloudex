@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cloudex</title><link rel="icon" href="cloud.svg"><link rel="stylesheet" href="style.css">
-<script defer src="app.js"></script></head>
+<title>Cloudex</title><link rel="icon" href="cloud.svg"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="hub.css">
+<script defer src="app.js"></script><script defer src="hub.js"></script></head>
 <body>
 <aside>
   <div class="brand"><img src="cloud.svg" alt="">Cloudex<button class="icon collapse" title="Toggle sidebar" data-icon="panel"></button></div>
@@ -10,6 +10,7 @@
   <nav>
     <button data-open="search" data-icon="search">Search chats</button>
     <button data-open="models" data-icon="box">Models</button>
+    <button id="browseHub" data-icon="discover">Model Hub<span id="hubDot" hidden></span></button>
     <button data-open="tune" data-icon="train">Fine-tuning</button>
     <button data-open="bench" data-icon="activity">Benchmarks</button>
   </nav>
@@ -22,6 +23,7 @@
 </aside>
 <button id="shade" aria-label="Close sidebar"></button>
 <main>
+  <section id="hub" hidden></section>
   <header>
     <button class="icon collapse" title="Show sidebar" data-icon="panel"></button>
     <button id="model" data-open="models"><span class="gem" data-icon="gem"></span><b id="modelName">Select model</b><span data-icon="down"></span></button>

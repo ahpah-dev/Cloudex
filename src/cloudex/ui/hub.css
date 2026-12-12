@@ -1,0 +1,87 @@
+body.browsing main> :not(#hub){display:none}
+#browseHub.current{background:#e4eeff;color:#205cdc}
+#browseHub.current svg{color:#205cdc}
+#hubDot{width:8px;height:8px;background:#316ffd;border-radius:50%;margin-left:auto}
+#hub:not([hidden]){height:100%;display:flex;flex-direction:column;background:linear-gradient(#fff9,#f5f9ffde 180px,#f6f9fd 350px),url(sky.png) center 65%/cover}
+.hubtop,.hubTitle,.filters,.publisher,.tags,.popularity,.hubsearch,.modelDetail,.modelDetail a,#transfer:not([hidden]){display:flex;align-items:center}
+.hubtop{justify-content:space-between;padding:0 32px;height:66px;flex:none}
+.hubtop button,#myModels,#transfer button,#hubMore{font-size:14px;gap:8px;padding:10px 14px}
+.hubtop button{color:#465b78;padding-left:8px}
+.hubtop svg,#myModels svg{width:17px}
+#hubNet{font-size:13px;color:#506789}
+#hubNet.online:before{content:"";display:inline-block;margin:0 8px 1px 0;width:7px;height:7px;background:#15b681;border-radius:50%;box-shadow:0 0 0 3px #17bd881c}
+.catalog{flex:1;overflow:auto;scrollbar-gutter:stable both-edges}
+.hubwrap{margin:10px auto 42px;width:min(1130px,calc(100% - 60px))}
+.hubTitle{justify-content:space-between;gap:10px}
+.hubTitle h1{font-size:36px;letter-spacing:-1.6px;margin:0}
+.hubTitle p{margin:6px 0 0;color:#506583}
+#myModels,#hubMore{background:#ffffffcd;border:1px solid #d8e3f2;flex:none}
+.hubsearch{background:white;border:1px solid #ccdbef;box-shadow:0 5px 18px #3053970d;gap:12px;margin:24px 0 16px;padding:7px 8px 7px 19px;border-radius:16px;color:#647897}
+.hubsearch:focus-within{border-color:#88b7fc;box-shadow:0 0 0 3px #3d8ef719}
+.hubsearch input{background:none;flex:1;min-width:0;border:0;outline:0;font-size:16px;color:#142242}
+.hubsearch button{color:white;font-size:14px;font-weight:600;background:var(--blue);padding:11px 22px}
+.hubsearch button:hover:not(:disabled){background:#144cce}
+.filters{gap:10px;margin-bottom:14px}
+.filters select{background:#ffffffd9;border:1px solid #d8e2f0;font-size:13px;color:#324764;font-weight:500;border-radius:9px;padding:8px 10px;min-width:0;cursor:pointer}
+#hubCount{margin-left:auto;color:#687c99;font-size:13px;flex:none}
+#ggufShortcuts{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:22px;color:#526781;font-size:13px}
+#ggufShortcuts span{font-size:12px;font-weight:600;margin-right:4px}
+#ggufShortcuts button{padding:6px 11px;font-size:13px;background:#ffffffbf;border:1px solid #dbe5f3;border-radius:20px;color:#36517a}
+#ggufShortcuts button:hover,#ggufShortcuts button[aria-pressed=true]{color:#1455cd;border-color:#9dbdf7;background:#e8f1ff}
+.publisherIcon.gguf{background:#def3fc;color:#14658d}
+#cards .ggufCard strong{display:-webkit-box;white-space:normal;overflow-wrap:anywhere;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.36}
+#cards .ggufCard .tags{margin-top:auto}
+.ggufCard .tags span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ggufCard .tags .family{flex:none}
+.variantPick select{font-variant-numeric:tabular-nums}
+.variantPick small{font:12px/1.45 Consolas,monospace;overflow-wrap:anywhere;margin:8px 2px 0}
+#transfer small{overflow-wrap:anywhere}
+#cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:14px}
+#cards .modelCard{display:flex;align-items:stretch;text-align:left;flex-direction:column;border-radius:16px;min-width:0;padding:18px 19px 14px;background:white;border:1px solid #dce5f1;box-shadow:0 3px 7px #29559005;gap:0}
+#cards .modelCard:hover,#myModels:hover,#hubMore:hover{border-color:#96baf3;box-shadow:0 6px 18px #2053ab10}
+.publisher{gap:8px;color:#58708c;font-size:13px}
+.publisherName,.modelCard strong,#transfer b{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.publisherIcon{background:#e6edf4;color:#58698d;border-radius:8px;width:26px;height:26px;display:grid;place-items:center;font-weight:700;flex:none}
+.publisherIcon.qwen3{background:#eee9ff;color:#664ad2}
+.publisherIcon.qwen2{background:#e3efff;color:#2770db}
+.publisherIcon.llama{background:#dbf5f4;color:#08817f}
+.tag,.tags span{border-radius:6px;font-size:12px;padding:4px 8px;background:#f1f4f9;color:#526781}
+.tag{margin-left:auto;white-space:nowrap}
+.installed{color:#0b8063;background:#e2faf2}
+.modelCard strong{font-size:17px;letter-spacing:-.3px;font-weight:600;margin:13px 0 10px}
+.tags{gap:7px}
+.tags .family{background:#ecf3ff;color:#285fb9}
+.popularity{gap:5px;font-size:12px;font-variant-numeric:tabular-nums;color:#687b98;margin-top:18px;padding-top:12px;border-top:1px solid #edf2f7}
+.popularity svg,.modelDetail svg{height:15px;width:15px}
+.popularity>svg+svg{margin-left:9px}
+.popularity span{margin-left:auto;transform:rotate(180deg)}
+#hubMore{margin:18px auto}
+#hubMore[hidden],#transfer[hidden]{display:none}
+#hubNote:not(:empty){padding:26px 0;text-align:center;color:#546688}
+.disclosure{font-size:12px;text-align:center;color:#667991;margin:25px 0 0;line-height:1.6}
+.modelDetail{justify-content:space-between;gap:16px;align-items:flex-start}
+.modelDetail strong{overflow-wrap:anywhere}
+.modelDetail a{flex:none;gap:5px;font-size:13px;text-decoration:none;color:#2866d9}
+.hubSpec{display:grid;grid-template-columns:1fr 1.3fr;gap:12px;font-size:14px;background:#f5f8fd;border-radius:14px;padding:17px;margin:20px 0}
+.hubSpec dt{color:#62738d}
+.hubSpec dd{margin:0;text-align:right;font-weight:500;overflow-wrap:anywhere}
+#transfer{padding:16px 38px;background:white;box-shadow:0 -5px 15px #3457900d;border-top:1px solid var(--line);gap:12px}
+#transfer div{flex:1;min-width:0}
+#transfer b{display:block;font-weight:600}
+#transfer progress{display:block;accent-color:#246bf4;width:100%;height:10px;margin:7px 0}
+#transfer button.primary:hover{background:#1657dd}
+@media(max-width:640px){
+ .hubwrap{width:calc(100% - 28px)}
+ .catalog{scrollbar-gutter:auto}
+ .hubtop,#transfer{padding:12px 14px}
+ .hubTitle{align-items:flex-start}
+ .hubTitle h1{font-size:29px}
+ .hubTitle p{font-size:13px}
+ .hubsearch{margin-top:16px;gap:7px;padding-left:10px}
+ .hubsearch button,#myModels,#transfer button{padding:9px;font-size:13px}
+ .filters select{flex:1;padding-inline:6px}
+ #ggufShortcuts{gap:5px;margin-bottom:16px}
+ #ggufShortcuts span{width:100%}
+ #ggufShortcuts button{padding:5px 9px;font-size:12px}
+ #hubCount{display:none}
+}
