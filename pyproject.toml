@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cloudex"
+version = "0.1.0"
+description = "Local language model inference with reusable KV buffers and LoRA fine-tuning"
+readme = "README.md"
+license = "Unlicense"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.6,<3",
+    "transformers>=5.17,<5.18",
+    "accelerate>=1.2,<2",
+    "safetensors>=0.5",
+    "peft>=0.22,<0.23",
+]
+
+[project.optional-dependencies]
+quant = ["bitsandbytes>=0.46,<1"]
+dev = ["pytest>=8,<10", "ruff>=0.11"]
+
+[project.scripts]
+cloudex = "cloudex.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
