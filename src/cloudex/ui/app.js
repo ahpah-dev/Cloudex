@@ -31,7 +31,12 @@ function icon(name){
 document.querySelectorAll("[data-icon]").forEach(el=>el.insertAdjacentHTML("afterbegin",icon(el.dataset.icon)));
 const input=$("#prompt"), dialog=$("dialog"), log=$("#log"), content=$("#content"), feedback=$("#feedback");
 const get=(key,fallback)=>JSON.parse(localStorage.getItem("cloudex."+key) || "null") ?? fallback;
-const settings={model:"",device:"auto",weights:"auto",kv:"native",adapter:"",ggufMode:"auto",context:2048,tokens:512,temperature:0.4,style:"Balanced",...get("settings",{})};
+const settings={model:"",device:"auto",weights:"auto",kv:"native",adapter:"",ggufMode:"auto",context:16384,tokens:16384,temperature:0.4,style:"Balanced",...get("settings",{})};
+if(!settings.longReplies){
+ if(settings.tokens===512||settings.tokens===2048)settings.tokens=16384;
+ if(settings.context===2048)settings.context=16384;
+ settings.longReplies=true;
+}
 const chats=get("history",[]);
 let active=null, task=null, attachment=null, info={models:[],adapters:[]}, panel="";
 const styles={
@@ -78,6 +83,7 @@ function display(){
  const loaded=info.active && key.every((value,i)=>value===info.active[i]);
  const ready=loaded && (gguf?info.active[5]:"Local · "+info.active[5].toUpperCase());
  $("#state").textContent=task && task.kind!=="chat"?"Working":ready||(settings.model?"Local engine":"No model");
+ if(dialog.open && panel==="agents")agentStatus();
  if(dialog.open && panel==="models")updateLoaded();
  $("#status").classList.toggle("wait",!settings.model || !!task);
  $("#send").innerHTML=icon(task?.kind==="chat"?"stop":"up");
@@ -189,6 +195,8 @@ function finish(body,m){
    }
    if(Number.isFinite(s.first_ms))metrics.push(Math.round(s.first_ms)+" ms to first text");
    metrics.push(s.reused+" reused");
+   if(s.limited)metrics.push(s.budget+s.prompt+1>=s.window?"Context full":"Response limit reached");
+   if(s.window)tools.title=s.prompt.toLocaleString("en")+" prompt tokens · up to "+s.budget.toLocaleString("en")+" output · "+s.window.toLocaleString("en")+" context";
    tools.append(metrics.join(" · "));
  }
  body.replaceChildren(rich(m.content),tools);
@@ -263,7 +271,7 @@ $("#new").onclick=()=>selectChat(null);
 document.addEventListener("keydown",e=>{
  if(e.ctrlKey&&e.key.toLowerCase()==="k"){e.preventDefault();selectChat(null);}
 });
-const titles={style:"Response style",search:"Search chats",models:"Models",settings:"Inference settings",tune:"Fine-tuning",bench:"Benchmarks"};
+const titles={agents:"Coding agents",style:"Response style",search:"Search chats",models:"Models",settings:"Inference settings",tune:"Fine-tuning",bench:"Benchmarks"};
 function select(id,label,values,selected){
  const group=node("label",label),control=node("select");control.id=id;
  for(const [value,title] of values)control.add(new Option(title,value));
@@ -374,7 +382,8 @@ function modelPanel(){
 function openPanel(kind){
  panel=kind;
  content.replaceChildren();notify("");$("h2").textContent=titles[kind];
- if(kind==="style"){
+ if(kind==="agents")agentPanel();
+ else if(kind==="style"){
    for(const [key,[description]] of Object.entries(styles)){
      if(key==="Quick"&&!isQwen4())continue;
      const button=node("button",key,"choice"+(responseStyle()===key?" active":""));
@@ -400,7 +409,7 @@ function openPanel(kind){
        cpu:"Run entirely on the CPU. The model and context need enough system RAM."
      };
      mode.onchange=()=>{hint.textContent=hints[mode.value];};mode.onchange();
-     const context=select("context","Context window",[2048,4096,8192,16384,32768].map(n=>[n,n.toLocaleString("en")+" tokens"]),settings.context);
+     const context=select("context","Context window",[2048,4096,8192,16384,32768,65536,131072].map(n=>[n,n.toLocaleString("en")+" tokens"]),settings.context);
      backend=()=>({ggufMode:mode.value,context:+context.value});
    }else{
      const device=select("device","Device",[["auto","Auto · based on free VRAM"],["cpu","CPU"],["cuda","NVIDIA GPU · CUDA"]],settings.device);
@@ -408,7 +417,9 @@ function openPanel(kind){
      const kv=select("kv","KV cache",[["native","Native precision"],["int8","INT8 · reduced memory"]],settings.kv);
      backend=()=>({device:device.value,weights:weights.value,kv:kv.value});
    }
-   const tokens=select("tokens","Response limit",[64,128,256,512,1024,2048].map(n=>[n,n+" tokens"]),settings.tokens);
+   const tokens=select("tokens","Response limit",[64,128,256,512,1024,2048,4096,8192,16384,32768,65536,131072].map(n=>[n,n.toLocaleString("en")+" tokens"]),settings.tokens);
+   const live=info.active?.[0]===settings.model && info.window;
+   content.append(node("p",(live?"Active window · "+live.toLocaleString("en")+" tokens. ":"")+"Your prompt and history share this window with the reply. Larger windows use more memory.","modeHint"));
    const temperature=select("temperature","Temperature",[0,0.2,0.4,0.6,0.8,1].map(t=>[t,t===0?"0 · greedy":String(t)]),settings.temperature);
    if(responseStyle()==="Quick"){
      temperature.value="0";temperature.disabled=true;

@@ -22,10 +22,11 @@ def backend(monkeypatch):
         def start(self, send):
             send(status="Loading")
 
-        def chat(self, messages, tokens, temperature, send):
+        def chat(self, messages, tokens, temperature, send, *, deltas):
             calls.append(("chat", messages, tokens, temperature))
-            send(answer="Sun")
-            send(answer="Sunny")
+            assert deltas
+            send(delta="Sun")
+            send(delta="ny.")
             return "Sunny.", {}
 
         def bench(self, prompt, send):
@@ -111,7 +112,7 @@ def test_gguf_cleanup_after_startup_failure(backend, monkeypatch):
         ("chat", MODEL, "--kv", "int8"),
         ("chat", MODEL, "--context", "256"),
         ("chat", MODEL, "--temperature", "nan"),
-        ("chat", MODEL, "--tokens", "5000"),
+        ("chat", MODEL, "--tokens", "131073"),
         ("bench", MODEL, "hi", "--repeats", "3"),
         ("bench", MODEL, "hi", "--tokens", "64"),
         ("tune", MODEL, "data", "output"),
@@ -123,3 +124,8 @@ def test_incompatible_arguments_before_startup(backend, args):
     with pytest.raises(ValueError):
         invoke(*args)
     assert not backend
+
+
+def test_gguf_long_reply(backend):
+    invoke("run", MODEL, "Hello", "--context", "131072", "--tokens", "65536")
+    assert backend[1][2] == 65536

@@ -3,9 +3,11 @@
 import argparse
 import gc
 import getpass
+import http.client
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -18,12 +20,14 @@ from urllib.request import urlopen
 
 import psutil
 
+from cloudex import agents
 from cloudex.gguf import GGUFEngine, catalog, free_vram
 
 ROOT = Path.cwd()
 UI = Path(__file__).with_name("ui")
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/agents.js": ("agents.js", "text/javascript; charset=utf-8"),
     "/hub.js": ("hub.js", "text/javascript; charset=utf-8"),
     "/hub.css": ("hub.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -64,12 +68,19 @@ class Runtime:
         from cloudex.hub import Hub
 
         self.hub = Hub(ROOT)
+        self.agent_key = None
+        self.agent_calls = 0
         self.lock = threading.Lock()
         self.engine = None
         self.key = None
         self.last_seen = time.monotonic()
 
+    def disconnect(self):
+        self.agent_key = None
+        self.agent_calls = 0
+
     def release(self):
+        self.disconnect()
         if isinstance(self.engine, GGUFEngine):
             self.engine.close()
         self.key = self.engine = None
@@ -92,10 +103,16 @@ class Runtime:
             },
             "adapters": list(folders("adapters")),
             "active": self.key,
+            "connected": bool(self.agent_key),
+            "calls": self.agent_calls,
             "busy": self.lock.locked(),
+            "window": getattr(self.engine, "window", getattr(self.engine, "context", None)),
         }
 
-    def run(self, action, args, send):
+    def run(self, action, args, send, *, port=None):
+        if action == "agents":
+            send(clients=agents.inventory(), folder=str(ROOT), done=True)
+            return
         if action == "hub":
             result = self.hub.handle(args["action"], args)
             if args["action"] == "inspect" and args.get("format") == "gguf":
@@ -112,6 +129,41 @@ class Runtime:
         if not self.lock.acquire(blocking=False):
             raise ValueError("Another task is running. Wait for it to finish.")
         try:
+            if action == "disconnect":
+                self.disconnect()
+                send(done=True)
+                return
+            if action == "connect":
+                model = catalog(ROOT).get(args.get("model"))
+                if not model or port is None:
+                    raise ValueError("Select a GGUF model for the coding API.")
+                name = args.get("agent")
+                if name:
+                    if not agents.command(name):
+                        raise ValueError("Coding agent unavailable.")
+                    folder = agents.project(args.get("project", ""))
+                self.run_gguf(action, args, model, send)
+                props = self.engine._json("/props")
+                if props.get("chat_template_caps", {}).get("supports_tools") is False:
+                    raise ValueError(
+                        "This model template does not support tools. Choose a tool-capable GGUF."
+                    )
+                key = self.agent_key or secrets.token_urlsafe(32)
+                if name:
+                    try:
+                        agents.launch(name, folder, port, key, self.engine.window)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(
+                            "The agent setup timed out. Check the CLI installation."
+                        ) from None
+                self.agent_key = key
+                send(
+                    done=True,
+                    active=self.key,
+                    window=self.engine.window,
+                    **({} if name else {"token": key}),
+                )
+                return
             if action == "unload":
                 self.release()
                 send(done=True)
@@ -177,14 +229,21 @@ class Runtime:
                 ids = engine.encode(
                     "\n".join(f"{m['role']}: {m['content']}" for m in messages) + "\nassistant:"
                 )
-            budget = max(1, min(2048, int(args["tokens"])))
-            if len(ids) + budget > engine.context:
+            budget = min(131072, int(args["tokens"]), engine.context - len(ids))
+            if budget < 1:
                 raise ValueError("Context full. Shorten your message or start a new chat.")
-            send(status="Thinking", active=self.key)
+            send(
+                status=f"Generating · up to {budget:,} tokens",
+                active=self.key,
+                budget=budget,
+                window=engine.context,
+            )
             tokens = []
 
             def update(token):
                 tokens.append(token)
+                if len(tokens) > 64 and len(tokens) % min(128, 1 + len(tokens) // 128):
+                    return
                 answer = engine.tokenizer.decode(tokens, skip_special_tokens=True)
                 if not answer.endswith("\ufffd"):
                     send(answer=answer)
@@ -197,6 +256,10 @@ class Runtime:
                 answer=engine.tokenizer.decode(tokens, skip_special_tokens=True),
                 stats={
                     "count": len(tokens),
+                    "window": engine.context,
+                    "prompt": len(ids),
+                    "budget": budget,
+                    "limited": len(tokens) >= budget and tokens[-1] not in engine.eos,
                     "rate": len(tokens) / result.seconds,
                     "reused": result.reused_tokens,
                     "cache": result.cache_bytes,
@@ -222,11 +285,13 @@ class Runtime:
             self.release()
             self.engine = GGUFEngine(model.path, mode, context)
         try:
-            self.engine.start(send, for_chat=action == "chat")
+            self.engine.start(send, for_chat=action == "chat", connect=action == "connect")
         except BaseException:
             self.release()
             raise
         self.key = [*key, self.engine.label]
+        if action == "connect":
+            return
         if action == "load":
             send(done=True, active=self.key)
         elif action == "bench":
@@ -236,7 +301,7 @@ class Runtime:
             send(status="Generating", active=self.key)
             answer, stats = self.engine.chat(
                 args["messages"],
-                min(2048, int(args["tokens"])),
+                int(args["tokens"]),
                 float(args["temperature"]),
                 send,
                 deltas=args.get("streamDeltas") is True,
@@ -288,9 +353,96 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write((json.dumps(obj, allow_nan=False) + "\n").encode())
         self.wfile.flush()
 
+    def api_error(self, status, message):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.emit(error={"message": message, "type": "cloudex_error"})
+
+    def agent_api(self, path):
+        runtime = self.server.runtime
+        auth = self.headers.get("Authorization", "").removeprefix("Bearer ") or self.headers.get(
+            "x-api-key", ""
+        )
+
+        def authorized():
+            key = runtime.agent_key
+            return key and secrets.compare_digest(auth.encode(), key.encode())
+
+        if not authorized():
+            return self.api_error(401, "Connect in Studio and use the current session key.")
+        body = None
+        if self.command == "POST":
+            size = self.headers.get("Content-Length", "")
+            if not size.isdigit() or len(size) > 9 or int(size) > MAX_BODY:
+                return self.api_error(413, "Expected a JSON request of at most 8 MiB.")
+            try:
+                body = json.loads(self.rfile.read(int(size)))
+            except ValueError:
+                return self.api_error(400, "Invalid JSON.")
+            if not isinstance(body, dict):
+                return self.api_error(400, "Expected a JSON object.")
+        # Keep the model pinned during the stream. Recheck after waiting behind a generation.
+        if not runtime.lock.acquire(timeout=30):
+            return self.api_error(429, "Model busy. Retry shortly.")
+        started = False
+        try:
+            if not authorized():
+                return self.api_error(401, "Session ended.")
+            engine = runtime.engine
+            if path.startswith("/v1/models"):
+                model = {
+                    "id": "cloudex",
+                    "object": "model",
+                    "owned_by": "cloudex",
+                    "created": 0,
+                    "context_length": engine.window,
+                }
+                self.headers_for("application/json")
+                if path == "/v1/models":
+                    self.emit(object="list", data=[model])
+                else:
+                    self.emit(**model)
+                return
+            if engine.process is None:
+                if not engine.port or not engine.model.path.samefile(
+                    engine._json("/props")["model_path"]
+                ):
+                    return self.api_error(503, "Shared model changed. Reconnect in Studio.")
+            elif engine.process.poll() is not None:
+                return self.api_error(503, "Model stopped. Reconnect in Studio.")
+            body["model"] = "cloudex"
+            with engine._request(path, body, timeout=600, passthrough=True) as response:
+                runtime.agent_calls += 1
+                self.send_response(response.status)
+                self.send_header(
+                    "Content-Type",
+                    "text/event-stream"
+                    if "text/event-stream" in response.getheader("Content-Type", "")
+                    else "application/json",
+                )
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                started = True
+                while chunk := response.read1(65536):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except (OSError, ValueError, KeyError, RuntimeError, http.client.HTTPException):
+            if not started:
+                self.api_error(502, "Local model unavailable. Reconnect in Studio.")
+        finally:
+            runtime.last_seen = time.monotonic()
+            runtime.lock.release()
+
     def do_GET(self):
         if not self.allowed():
             return self.send_error(403)
+        path = self.path.partition("?")[0]
+        if path in ("/v1/models", "/v1/models/cloudex"):
+            return self.agent_api(path)
         if self.path == "/info":
             self.server.runtime.last_seen = time.monotonic()
             self.headers_for("application/json")
@@ -303,9 +455,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if not self.allowed() or self.headers.get("X-Cloudex") != "1":
+        if not self.allowed():
             return self.send_error(403)
-        if self.path not in ("/chat", "/hub", "/train", "/bench", "/load", "/unload", "/folder"):
+        path = self.path.partition("?")[0]
+        if path in (
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/responses",
+        ):
+            return self.agent_api(path)
+        if self.headers.get("X-Cloudex") != "1":
+            return self.send_error(403)
+        if self.path not in (
+            "/chat",
+            "/hub",
+            "/train",
+            "/bench",
+            "/load",
+            "/unload",
+            "/folder",
+            "/agents",
+            "/connect",
+            "/disconnect",
+        ):
             return self.send_error(404)
         size = self.headers.get("Content-Length", "")
         if not size.isdigit() or len(size) > 9 or int(size) > MAX_BODY:
@@ -313,7 +486,10 @@ class Handler(BaseHTTPRequestHandler):
         self.headers_for("application/x-ndjson")
         try:
             self.server.runtime.run(
-                self.path[1:], json.loads(self.rfile.read(int(size))), self.emit
+                self.path[1:],
+                json.loads(self.rfile.read(int(size))),
+                self.emit,
+                port=self.server.server_port,
             )
         except (BrokenPipeError, ConnectionResetError):
             return

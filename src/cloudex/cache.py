@@ -14,7 +14,10 @@ class Buffer:
 
     def write(self, x, start, capacity):
         dtype = x.dtype
-        if self.data is None or self.data.size(-2) < capacity:
+        # A high generation limit should not preallocate the whole window for a short turn.
+        used = start + x.size(-2)
+        if self.data is None or self.data.size(-2) < used:
+            capacity = min(capacity, max(512, used, start * 2))
             shape = (*x.shape[:-2], capacity, x.size(-1))
             storage = x.new_empty(shape, dtype=torch.int8 if self.compact else x.dtype)
             if start:

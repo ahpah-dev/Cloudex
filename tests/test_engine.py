@@ -157,3 +157,15 @@ def test_cli(checkpoint, monkeypatch, capsys):
     main()
     result = json.loads(capsys.readouterr().out)
     assert result["dynamic"]["kv_buffer_bytes"] > result["cold"]["kv_buffer_bytes"]
+
+
+def test_large_limit_allocates_incrementally():
+    from cloudex.cache import Buffer
+
+    buf = Buffer(False)
+    data = torch.ones((1, 1, 8, 4))
+    buf.write(data, 0, 131072)
+    assert buf.data.size(-2) == 512
+    result = buf.write(torch.zeros((1, 1, 506, 4)), 8, 131072)
+    assert torch.equal(result[..., :8, :], data)
+    assert result.size(-2) == 514

@@ -55,10 +55,10 @@ def parser():
         cmd.add_argument(
             "--tokens",
             type=int,
-            default=None if name == "bench" else 64,
+            default=None if name == "bench" else (16384 if name == "chat" else 64),
             help="Safetensors only. GGUF benchmarks use 16 tokens per pass."
             if name == "bench"
-            else "Maximum generated tokens (default 64)",
+            else "Maximum generated tokens (chat defaults to 16384, run to 64)",
         )
         cmd.add_argument("--draft", type=int, default=0, help="Greedy prompt lookup width")
         if name == "bench":
@@ -117,8 +117,10 @@ def execute_gguf(args):
     if not 512 <= context <= 131072:
         raise ValueError("GGUF --context must be between 512 and 131072.")
     if args.command != "bench":
-        if not 1 <= args.tokens <= min(context - 1, 8192):
-            raise ValueError("--tokens must be 1–8192 and smaller than the GGUF context.")
+        if not 1 <= args.tokens <= 131072:
+            raise ValueError(
+                "--tokens must be 1–131072. The available context determines the actual limit."
+            )
         if not 0 <= args.temperature <= 5:
             raise ValueError("GGUF --temperature must be between 0 and 5.")
 
@@ -131,18 +133,19 @@ def execute_gguf(args):
     def respond(messages):
         if args.command == "chat":
             print("cloud > ", end="", flush=True)
-        written = ""
+        written = 0
 
         def send(**event):
             nonlocal written
             status(**event)
-            answer = event.get("answer")
-            if answer and answer.startswith(written):
-                print(answer[len(written) :], end="", flush=True)
-                written = answer
+            chunk = event.get("delta")
+            if chunk:
+                print(chunk, end="", flush=True)
+                written += len(chunk)
 
-        reply, _ = engine.chat(messages, args.tokens, args.temperature, send)
-        send(answer=reply)
+        reply, _ = engine.chat(messages, args.tokens, args.temperature, send, deltas=True)
+        if not written:
+            print(reply, end="")
         print()
         return reply
 
@@ -211,10 +214,13 @@ def execute(args):
             prompt = engine.tokenizer.apply_chat_template(
                 turn, tokenize=True, return_dict=False, add_generation_prompt=True
             )
-            if len(prompt) + options["max_new_tokens"] > engine.context:
+            if len(prompt) >= engine.context:
                 print("Context full. Use /clear or shorten the message.")
                 return None
-            result = engine.generate_ids(prompt, **options)
+            result = engine.generate_ids(
+                prompt,
+                **{**options, "max_new_tokens": min(args.tokens, engine.context - len(prompt))},
+            )
             reply = engine.tokenizer.decode(result.tokens, skip_special_tokens=True)
             print(f"cloud > {reply}")
             return reply

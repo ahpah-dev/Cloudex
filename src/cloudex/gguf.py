@@ -198,7 +198,7 @@ class GGUFEngine:
         self.mode = mode
         self.placement = mode
         self.inkling_bias = None
-        self.context = int(context)
+        self.context = self.window = int(context)
         self.process = None
         self.port = None
         self.token = None
@@ -207,6 +207,7 @@ class GGUFEngine:
 
     def close(self):
         child, self.process = self.process, None
+        self.window = self.context
         self.port = self.token = None
         self.inkling_bias = None
         self.label = ""
@@ -219,7 +220,7 @@ class GGUFEngine:
                 child.wait()
 
     @contextmanager
-    def _request(self, endpoint, payload=None, timeout=2):
+    def _request(self, endpoint, payload=None, timeout=2, *, passthrough=False):
         conn = http.client.HTTPConnection(HOST, self.port, timeout=timeout)
         headers = {"Content-Type": "application/json"}
         if self.token:
@@ -230,7 +231,7 @@ class GGUFEngine:
             else:
                 conn.request("POST", endpoint, json.dumps(payload), headers=headers)
             response = conn.getresponse()
-            if response.status != 200:
+            if response.status != 200 and not passthrough:
                 error = response.read(4096).decode("utf-8", "replace")
                 try:
                     error = json.loads(error)["error"]["message"]
@@ -246,7 +247,8 @@ class GGUFEngine:
         with self._request(path) as response:
             return json.load(response)
 
-    def _reuse(self):
+    def _reuse(self, *, connect=False):
+        previous = self.port
         ports = _matching_servers(self.model.path)
         for port in ports:
             self.port = port
@@ -254,7 +256,16 @@ class GGUFEngine:
                 props = self._json("/props")
                 if not self.model.path.samefile(props["model_path"]):
                     continue
-                if any(slot.get("is_processing") is False for slot in self._json("/slots")):
+                slots = self._json("/slots")
+                if slots and (connect or any(slot.get("is_processing") is False for slot in slots)):
+                    self.window = min(
+                        int(
+                            slot.get("n_ctx")
+                            or props.get("default_generation_settings", {}).get("n_ctx")
+                            or self.context
+                        )
+                        for slot in slots
+                    )
                     self.label = f"Shared · {port}"
                     return True
             except (
@@ -266,7 +277,7 @@ class GGUFEngine:
                 TypeError,
             ):
                 continue
-        self.port = None
+        self.port = previous if previous in ports else None
         if ports:
             raise RuntimeError(
                 "The existing server for this model is busy or unavailable. Retry when idle."
@@ -347,7 +358,7 @@ class GGUFEngine:
             for line in stream:
                 self.logs.append(line.strip()[:500])
 
-    def start(self, send, *, for_chat=False):
+    def start(self, send, *, for_chat=False, connect=False):
         if self.process is not None:
             if self.process.poll() is None:
                 return
@@ -355,7 +366,7 @@ class GGUFEngine:
         if for_chat and self.port is not None:
             # chat() verifies the file and selects an idle server right before sending.
             return
-        if self.mode == "auto" and self._reuse():
+        if self.mode == "auto" and self._reuse(connect=connect):
             send(status=f"Using local llama.cpp on port {self.port}")
             return
         free, capability = gpu_info() if self.mode != "cpu" else (None, None)
@@ -465,6 +476,18 @@ class GGUFEngine:
             time.sleep(0.25)
         raise RuntimeError("Timed out loading GGUF. Try a smaller quantization or context.")
 
+    def prompt_size(self, payload):
+        template = {
+            k: payload[k]
+            for k in ("messages", "chat_template_kwargs", "tools", "tool_choice")
+            if k in payload
+        }
+        with self._request("/apply-template", template, timeout=30) as response:
+            prompt = json.load(response)["prompt"]
+        options = {"content": prompt, "add_special": True, "parse_special": True}
+        with self._request("/tokenize", options, timeout=30) as response:
+            return len(json.load(response)["tokens"])
+
     def chat(self, messages, tokens, temperature, send, *, deltas=False):
         if not messages or any(
             not isinstance(m, dict)
@@ -484,7 +507,7 @@ class GGUFEngine:
             "messages": messages,
             "temperature": float(temperature),
             "stream": True,
-            "max_tokens": max(1, min(8192, int(tokens))),
+            "max_tokens": max(1, min(131072, int(tokens))),
             "cache_prompt": True,
             "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": False},
@@ -508,12 +531,20 @@ class GGUFEngine:
                 self.inkling_bias = {str(ids[0]): -100} if len(ids) == 1 else {}
             if self.inkling_bias:
                 payload["logit_bias"] = self.inkling_bias
+        prompt_size = self.prompt_size(payload)
+        available = self.window - prompt_size - 1
+        if available < 1:
+            raise ValueError(
+                f"Context full ({self.window:,} tokens). Start a new chat or use a larger window."
+            )
+        budget = payload["max_tokens"] = min(payload["max_tokens"], available)
+        send(status=f"Generating · up to {budget:,} tokens", budget=budget, window=self.window)
         start = time.perf_counter()
         first = None
         chunks = []
         timings = {}
         count = 0
-        complete = False
+        complete = limited = False
         try:
             with self._request("/v1/chat/completions", payload, timeout=300) as response:
                 for raw in response:
@@ -530,6 +561,7 @@ class GGUFEngine:
                     usage = event.get("usage") or {}
                     count = usage.get("completion_tokens", count)
                     for choice in event.get("choices", []):
+                        limited |= choice.get("finish_reason") == "length"
                         text = (choice.get("delta") or {}).get("content")
                         if text:
                             if first is None:
@@ -549,6 +581,10 @@ class GGUFEngine:
         count = timings.get("predicted_n") or count
         return "".join(chunks), {
             "count": count,
+            "budget": budget,
+            "prompt": prompt_size,
+            "window": self.window,
+            "limited": limited or count >= budget,
             "rate": count / elapsed,
             "reused": timings.get("cache_n", 0),
             "first_ms": (first - start) * 1000,

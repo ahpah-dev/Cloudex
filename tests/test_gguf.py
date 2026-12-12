@@ -74,7 +74,7 @@ class LocalServer(BaseHTTPRequestHandler):
         self.end_headers()
         result = {
             "/props": {"model_path": str(self.server.model)},
-            "/slots": [{"is_processing": self.server.busy}],
+            "/slots": [{"is_processing": self.server.busy, "n_ctx": 16384}],
         }[self.path]
         self.wfile.write(json.dumps(result).encode())
 
@@ -83,6 +83,9 @@ class LocalServer(BaseHTTPRequestHandler):
         self.server.requests.append((self.path, body))
         self.send_response(200)
         self.end_headers()
+        if self.path == "/apply-template":
+            self.wfile.write(b'{"prompt":"rendered"}')
+            return
         if self.path == "/tokenize":
             self.wfile.write(b'{"tokens":[6789]}')
             return
@@ -143,10 +146,14 @@ def test_studio_stream_bench_and_detach(server):
     assert [e["answer"] for e in events if "answer" in e] == ["Blue", "Blue skies", "Blue skies"]
     stats = events[-1]["stats"]
     assert stats["reused"] == 17 and stats["count"] == 3 and stats["decode"] == 8.4
-    assert server.requests[1][1]["logit_bias"] == {"6789": -100}
+    assert server.requests[3][1]["logit_bias"] == {"6789": -100}
     runtime.run("bench", {**args, "prompt": "sky"}, emit)
     assert len(events[-1]["stats"]["gguf"]) == 2
-    assert [path for path, _ in server.requests] == ["/tokenize"] + ["/v1/chat/completions"] * 3
+    assert [path for path, _ in server.requests] == ["/tokenize"] + [
+        "/apply-template",
+        "/tokenize",
+        "/v1/chat/completions",
+    ] * 3
     with pytest.raises(ValueError, match="Safetensors"):
         runtime.run("train", args, emit)
     runtime.run("unload", {}, emit)
@@ -371,3 +378,73 @@ def test_profile_only_for_matching_weights_and_budget(local, monkeypatch):
     assert gguf.tuned_split(runtime, gguf.checkpoint(local), 2048, free) is None
     monkeypatch.setattr(gguf.psutil, "virtual_memory", lambda: SimpleNamespace(available=1024**3))
     assert gguf.tuned_split(runtime, model, 2048, free) is None
+
+
+def test_shared_budget_uses_real_window(server):
+    engine = gguf.GGUFEngine(server.model, context=2048)
+    engine.start(lambda **_: None)
+    _, stats = engine.chat([{"role": "user", "content": "Hello"}], 131072, 0, lambda **_: None)
+    assert stats["window"] == 16384 and stats["budget"] == 16382
+    assert server.requests[-1][1]["max_tokens"] == 16382
+    assert server.requests[-2][1]["content"] == "rendered"
+    engine.prompt_size = lambda payload: 16384
+    with pytest.raises(ValueError, match="Context full"):
+        engine.chat([{"role": "user", "content": "Hello"}], 16384, 0, lambda **_: None)
+
+
+def test_authenticated_local_gateway(server):
+    from http.client import HTTPConnection
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), studio.Handler) as api:
+        api.runtime = studio.Runtime()
+        thread = threading.Thread(target=api.serve_forever, daemon=True)
+        thread.start()
+
+        def request(path, body=None, **headers):
+            client = HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+            client.request(
+                "GET" if body is None else "POST",
+                path,
+                None if body is None else json.dumps(body),
+                headers,
+            )
+            reply = client.getresponse()
+            data = reply.read()
+            client.close()
+            return reply.status, data
+
+        ui = {"X-Cloudex": "1"}
+        try:
+            assert request("/v1/models")[0] == 401
+            assert request("/connect", {"model": "GGUF · tuned.gguf"})[0] == 403
+            server.busy = True  # Handshake only, no inference needed.
+            status, data = request("/connect", {"model": "GGUF · tuned.gguf"}, **ui)
+            assert not server.requests
+            server.busy = False
+            token = json.loads(data.splitlines()[-1])["token"]
+            assert status == 200 and token.encode() not in request("/info")[1]
+            auth = {"Authorization": "Bearer " + token}
+            assert request("/v1/models", **auth, Origin="https://example.com")[0] == 403
+            assert request("/v1/models", **auth, Host="example.org")[0] == 403
+            status, data = request("/v1/models", **auth)
+            assert status == 200 and json.loads(data)["data"][0]["id"] == "cloudex"
+            for path in (
+                "/v1/responses",
+                "/v1/chat/completions",
+                "/v1/messages?beta=true",
+                "/v1/messages/count_tokens",
+            ):
+                header = {"x-api-key": token} if "messages" in path else auth
+                payload = {"stream": True, "tools": [{"name": "echo"}], "model": "cloudex"}
+                code, data = request(path, payload, **header)
+                assert code == 200 and data.endswith(b"data: [DONE]\n\n")
+                assert server.requests[-1] == (path.split("?")[0], payload)
+            assert request("/unload", {}, **auth)[0] == 403
+            assert request("/v1/other", {}, **auth)[0] == 403
+            assert request("/disconnect", {}, **ui)[0] == 200
+            assert request("/v1/responses", {}, **auth)[0] == 401
+            assert api.runtime.engine.port == server.server_port
+        finally:
+            api.shutdown()
+            thread.join()
+            api.runtime.release()

@@ -21,6 +21,33 @@ For a fresh checkout, install the dependencies into a virtual environment named 
 - **Benchmarks** measures the selected runtime. Compare runs on your own hardware with a representative prompt.
 - **Privacy** · Studio listens on `127.0.0.1:47831`. It stores chats and attached text in local browser storage, including in the dedicated Windows profile under `%LOCALAPPDATA%\Cloudex\Browser`. Delete a chat with the × beside its title. Use a trusted PC and keep the port local.
 
+### Longer replies
+
+**Settings → Response limit** offers up to 131,072 tokens. The default is 16,384. On first use after upgrading, Studio raises old 512 and 2,048 reply settings and the old 2,048 context setting to 16,384. You can select smaller limits again. The CLI uses 16,384 for interactive chat and 64 for one-off runs.
+
+The limit is a ceiling. The prompt, chat template, history and output share one context window. Studio measures the formatted prompt and fits the response to the available space. It leaves one token of margin for GGUF. A full window requires a fresh conversation or a larger context. A model can finish earlier. Hover over the reply statistics to see the budget. Native KV buffers grow as text arrives.
+
+For longer GGUF runs, choose a supported **Context window** before starting the server. Large windows need more memory and can affect speed. Auto reuses the actual window of an existing server. It cannot resize a running server. Recent llama.cpp builds with `/apply-template` and `/tokenize` are required.
+
+### Coding agents
+
+1. Open **Coding agents** and select a tool-capable GGUF. Verify the full path to a trusted project. It defaults to the directory where you started Studio.
+2. Click **Connect** on an installed Windows client. Cloudex loads or reuses the selected model, enables a loopback API and opens an interactive terminal. Enter the task in that terminal. Normal client onboarding, permissions and project trust checks still apply.
+3. Keep Studio open. **Disconnect** revokes the session key and leaves terminals and shared model servers running. Loading another engine or exiting Studio also ends the connection. Reconnect after a restart.
+
+| Client | Connection |
+| --- | --- |
+| Codex CLI | OpenAI Responses with an isolated Codex home |
+| [Claude Code](https://code.claude.com/docs/en/llm-gateway) | Anthropic Messages |
+| [OpenCode](https://opencode.ai/docs/models/), [Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models), Cline CLI, Kilo Code CLI, [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/model-providers/), Pi, [Aider](https://aider.chat/docs/llms/openai-compat.html), [Continue CLI](https://docs.continue.dev/cli/configuration), [Mistral Vibe](https://docs.mistral.ai/vibe/code/cli/configuration) | OpenAI-compatible Chat Completions |
+| [VS Code Copilot Chat](https://code.visualstudio.com/docs/agent-customization/model-providers), [Continue](https://docs.continue.dev/reference), [Zed](https://zed.dev/docs/ai/use-api-access), Cline, Kilo and Roo extensions | Open **Editors & API access** and copy settings into the local editor. |
+
+Install clients separately and restart Studio to refresh PATH. Detection includes common npm launchers and the Kilo CLI bundled with VS Code. A detected launcher may require additional setup. Support depends on the client version and model template. Agent prompts and tool schemas can consume thousands of tokens. Clients manage their own output limits. Studio's response style and limit apply to Studio chat.
+
+The API is off until you connect. Under **Editors & API access**, enable it to copy the session key. The default OpenAI base URL is `http://127.0.0.1:47831/v1` and the model ID is `cloudex`. Anthropic clients use the same URL without `/v1`. The gateway supports `/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens` with Bearer or x-api-key authentication. It forwards streaming and tool calls to the local llama.cpp build. Only the client executes tools. Requests are serialized and limited to 8 MiB.
+
+Keep keys and copied profiles out of version control. Use trusted local clients that support custom endpoints. Cloudex does not create a public tunnel. Vendor-hosted services cannot reach this PC's loopback address. Clients can read files, run commands and contact their own services. Cloudex uses launch arguments, child environment variables and per-launch files under `%LOCALAPPDATA%\Cloudex\Agents`. These files may contain session credentials or client history and persist after disconnect.
+
 ### GGUF and mixture of experts
 
 For new servers, install a [llama.cpp build](https://github.com/ggml-org/llama.cpp/releases) that supports your hardware, model architecture, tokenizer and quantization. Set `CLOUDEX_LLAMA_SERVER` to the full executable path before launching Studio or put `llama-server` on PATH. On Windows, Cloudex also checks the Unsloth build at `%USERPROFILE%\.unsloth\llama.cpp\build\bin\Release\llama-server.exe` before PATH. The runtime and model files are separate downloads.
@@ -35,12 +62,13 @@ For new servers, install a [llama.cpp build](https://github.com/ggml-org/llama.c
 | Hybrid | Starts a separate server with expert weights on CPU and other layers eligible for GPU offload. |
 | CPU only | Starts a separate server with accelerator offload disabled. |
 
-Shared servers must declare `--host 127.0.0.1`, use an absolute model path and expose matching `/props` and idle `/slots`. Cloudex sends your chat to that local process, which retains its own context, logging and caching settings. Busy matches cause a retry message. A shared process stays running when Cloudex exits.
+Shared servers must declare `--host 127.0.0.1`, use an absolute model path and expose matching `/props` and `/slots`. Cloudex sends your chat to that local process, which retains its own context, logging and caching settings. Chat asks you to retry busy matches. Coding clients can connect while the model is busy. A shared process stays running when Cloudex exits.
 
-New servers use a private loopback port, a temporary API key and one slot. Studio starts at 2,048 tokens to reduce memory pressure. The CLI defaults to 4,096 tokens. GPU modes request Flash Attention and Q8 KV storage, with a 768 MiB fit margin and automatic MoE cache sizing where supported. Inkling uses zero thinking effort and discourages the thinking delimiter when the tokenizer identifies it, favoring shorter responses. This can trade reasoning quality for lower latency.
+New servers use a private loopback port, a temporary API key and one slot. Studio starts with a 16,384-token context. The CLI defaults to 4,096 tokens. GPU modes request Flash Attention and Q8 KV storage, with a 768 MiB fit margin and automatic MoE cache sizing where supported. Inkling uses zero thinking effort and discourages the thinking delimiter when the tokenizer identifies it, favoring shorter responses. This can trade reasoning quality for lower latency.
 
 ```sh
 cloudex run ./models/tuned.gguf "Explain cirrus clouds" --tokens 128
+cloudex chat ./models/tuned.gguf --context 65536 --tokens 32768
 cloudex chat ./models/moe-00001-of-00002.gguf --device hybrid --context 4096
 cloudex bench ./models/tuned.gguf "Explain why the sky is blue" --device auto
 ```

@@ -149,3 +149,25 @@ main{background-size:auto,auto 93%}
 }
 @media(max-height:650px){#welcome img{display:none}h1{margin:5px 0 18px}#center{transform:none}#suggestions{margin-top:12px}#prompt{min-height:36px}header{height:52px}footer{min-height:32px}}
 @media(max-height:440px){#welcome,#suggestions,footer{display:none}}
+
+dialog:has(#agentModel){width:min(540px,94vw)}
+.agentBar,.agentLaunch{display:flex;align-items:center;justify-content:space-between}
+.agentBar{background:#f2f6fd;padding:10px 13px;margin-bottom:15px;border-radius:12px;color:var(--muted);font-size:13px;gap:8px}
+#agentStatus:before{content:"";display:inline-block;width:7px;height:7px;background:currentColor;border-radius:50%;margin:0 8px 1px 0}
+#agentStatus.online{color:#087b60}
+#disconnect{color:#245aba;padding:5px 8px}
+#disconnect[hidden]{display:none}
+#agentModel{text-overflow:ellipsis}
+.agentGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.agentLaunch{border:1px solid var(--line);padding:11px 14px;text-align:left;font-size:14px;font-weight:600;gap:4px}
+.agentLaunch:hover{border-color:#90b2fc}
+.agentLaunch small,.agentLaunch svg{color:#235ed3;font-weight:500}
+.agentLaunch svg,.copyDetails svg{width:15px;height:15px}
+.agentNote{margin-top:12px;line-height:1.5}
+.editors{margin-top:15px;border-top:1px solid var(--line);padding-top:14px}
+.editors summary{cursor:pointer;color:#245aba;font-size:14px;font-weight:600}
+.editors select{margin-top:12px}
+.editors p{font-size:13px;margin:8px 0}
+.copyDetails{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+.copyDetails button{font-size:13px;background:#f2f6fd;padding:8px 10px;gap:6px}
+@media(max-width:430px){.agentGrid{grid-template-columns:1fr}.agentLaunch{padding:9px 11px}}
