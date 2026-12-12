@@ -79,7 +79,10 @@ class Engine:
     def encode(self, prompt, *, chat=False):
         if chat:
             return self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}], tokenize=True, add_generation_prompt=True
+                [{"role": "user", "content": prompt}],
+                tokenize=True,
+                return_dict=False,
+                add_generation_prompt=True,
             )
         return self.tokenizer.encode(prompt, add_special_tokens=True)
 
@@ -108,6 +111,7 @@ class Engine:
         top_k=40,
         draft_tokens=0,
         ignore_eos=False,
+        on_token=None,
     ) -> Result:
         prompt = list(prompt)
         if not prompt or max_new_tokens < 1:
@@ -125,14 +129,14 @@ class Engine:
         with self._lock:
             try:
                 return self._decode(
-                    prompt, max_new_tokens, temperature, top_k, draft_tokens, ignore_eos
+                    prompt, max_new_tokens, temperature, top_k, draft_tokens, ignore_eos, on_token
                 )
             except BaseException:
                 # A failed forward can leave different layers at different positions.
                 self.reset()
                 raise
 
-    def _decode(self, prompt, budget, temperature, top_k, draft_tokens, ignore_eos):
+    def _decode(self, prompt, budget, temperature, top_k, draft_tokens, ignore_eos, on_token):
         t0 = perf_counter()
         end = len(prompt) + budget
         reuse = self.cache.prepare(prompt, end - 1)
@@ -141,6 +145,8 @@ class Engine:
         token = sample(logits[-1:], temperature, top_k).item()
         first = perf_counter()
         history = prompt + [token]
+        if on_token is not None:
+            on_token(token)
         accepted = 0
         lookup = Lookup()
         stop = set() if ignore_eos else self.eos
@@ -153,6 +159,8 @@ class Engine:
             guesses = sample(logits, temperature, top_k).tolist()
             for i, predicted in enumerate(guesses):
                 history.append(predicted)
+                if on_token is not None:
+                    on_token(predicted)
                 if predicted in stop or i == len(proposal) or predicted != proposal[i]:
                     break
                 accepted += 1

@@ -24,6 +24,10 @@ dev = ["pytest>=8,<10", "ruff>=0.11"]
 
 [project.scripts]
 cloudex = "cloudex.cli:main"
+cloudex-studio = "cloudex.studio:main"
+
+[tool.setuptools.package-data]
+cloudex = ["ui/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

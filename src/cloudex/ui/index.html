@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cloudex</title><link rel="icon" href="cloud.svg"><link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script></head>
+<body>
+<aside>
+  <div class="brand"><img src="cloud.svg" alt="">Cloudex<button class="icon collapse" title="Toggle sidebar" data-icon="panel"></button></div>
+  <button id="new" data-icon="plus">New chat <kbd>Ctrl K</kbd></button>
+  <nav>
+    <button data-open="search" data-icon="search">Search chats</button>
+    <button data-open="models" data-icon="box">Models</button>
+    <button data-open="tune" data-icon="train">Fine-tuning</button>
+    <button data-open="bench" data-icon="activity">Benchmarks</button>
+  </nav>
+  <div class="label">Recent chats</div>
+  <div id="history"></div>
+  <div class="bottom">
+    <button data-open="settings" data-icon="gear">Settings</button>
+    <div id="profile"><span id="initial"></span><div><b id="user"></b><small>Personal workspace</small></div></div>
+  </div>
+</aside>
+<button id="shade" aria-label="Close sidebar"></button>
+<main>
+  <header>
+    <button class="icon collapse" title="Show sidebar" data-icon="panel"></button>
+    <button id="model" data-open="models"><span class="gem" data-icon="gem"></span><b id="modelName">Select model</b><span data-icon="down"></span></button>
+    <button id="status" data-open="models"><i></i><span id="state">Connecting</span></button>
+    <button class="icon" title="Inference settings" data-icon="sliders" data-open="settings"></button>
+  </header>
+  <div id="log" role="log"></div>
+  <section id="center">
+    <div id="welcome"><img src="cloud.svg" alt=""><h1>How can I help<span id="hello"></span>?</h1></div>
+    <form id="composer">
+      <div id="filebar" hidden><button type="button" id="remove" data-icon="x"><span></span></button></div>
+      <textarea rows="1" id="prompt" placeholder="Ask Cloudex anything..." aria-label="Message Cloudex" autofocus></textarea>
+      <div id="actions">
+        <button type="button" id="attach" title="Attach a text file" class="icon" data-icon="plus"></button>
+        <input type="file" hidden id="file" accept=".txt,.md,.csv,.json,.js,.py,.html,.css,.log">
+        <button type="button" id="style" data-icon="spark" data-open="style"><span id="styleName">Balanced</span><span data-icon="down"></span></button>
+        <button id="send" class="icon" title="Send message"></button>
+      </div>
+    </form>
+    <div id="suggestions">
+      <button data-icon="pen" data-prompt="Help me write a concise email about ">Write</button>
+      <button data-icon="code" data-prompt="Write a function that ">Code</button>
+      <button data-icon="bulb" data-prompt="Brainstorm five creative ideas for ">Brainstorm</button>
+      <button data-icon="list" data-prompt="Summarize the key points of this text: ">Summarize</button>
+    </div>
+    <div id="notice" role="status"></div>
+  </section>
+  <footer data-icon="shield">Local inference · Your chats stay on this device</footer>
+</main>
+<dialog>
+  <div class="heading"><h2></h2><button class="icon" title="Close" data-icon="x" id="close"></button></div>
+  <div id="content"></div>
+  <div id="feedback" role="status"></div>
+</dialog>
+</body></html>

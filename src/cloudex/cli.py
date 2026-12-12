@@ -65,7 +65,7 @@ def chat(engine, options):
             continue
         turn = messages + [{"role": "user", "content": text}]
         prompt = engine.tokenizer.apply_chat_template(
-            turn, tokenize=True, add_generation_prompt=True
+            turn, tokenize=True, return_dict=False, add_generation_prompt=True
         )
         if len(prompt) + options["max_new_tokens"] > engine.context:
             print("Context full. Use /clear or shorten the message.")

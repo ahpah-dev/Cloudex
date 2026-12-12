@@ -4,6 +4,17 @@ Cloudex runs local Llama, Qwen2 and Qwen3 text checkpoints on a CPU or one NVIDI
 
 **Scope** · Single sequence, dense full-attention models, Hugging Face Safetensors directories with a tokenizer. No hosted endpoint, remote model code or automatic model downloads. GGUF, sliding windows, multimodal models, MoE and prequantized checkpoints are outside this version.
 
+## Cloudex Studio
+
+On Windows, open **Cloudex** from the desktop or Start menu after installing its shortcut. Studio opens a standalone browser window. Pick a model at the top, type a message and press Enter. Shift+Enter adds a line. Ctrl+K starts a new conversation.
+
+For a fresh checkout, install the dependencies into a virtual environment named `.venv` using the steps below. Run `.\Install-Shortcut.ps1` in PowerShell from the repository root. You can also run `cloudex-studio` in the activated environment.
+
+- **Models** lists each Safetensors checkpoint in its own subdirectory under `models/`. Use Refresh after adding a directory. The first message loads the selected model. Unload releases it.
+- **Settings** controls the device, weight precision, KV cache, response limit and sampling temperature. Auto uses a free-memory estimate to select CUDA or CPU. Choose CPU manually if the GPU runs out of memory.
+- **Fine-tuning** accepts a local prompt/completion JSONL file up to 6 MB. Select the resulting adapter under Models. The Benchmarks panel compares three decoding paths against the same prompt.
+- **Privacy**. Studio listens on `127.0.0.1:47831`. It stores chats and attached text in local browser storage, including in the dedicated Windows browser profile under `%LOCALAPPDATA%\Cloudex\Browser`. Delete a chat with the × beside its title. Use a trusted PC and keep the port local.
+
 ## First run
 
 Use Python 3.11 in a virtual environment. Install [PyTorch](https://pytorch.org/get-started/locally/) for your hardware first, then run these commands from the repository root. Replace `./models/local` with a local checkpoint directory containing `config.json`, tokenizer files and weights.
