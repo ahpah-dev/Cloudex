@@ -32,7 +32,7 @@ For longer GGUF runs, choose a supported **Context window** before starting the 
 ### Coding agents
 
 1. Open **Coding agents** and select a tool-capable GGUF. Verify the full path to a trusted project. It defaults to the directory where you started Studio.
-2. Click **Connect** on an installed Windows client. Cloudex loads or reuses the selected model, enables a loopback API and opens an interactive terminal. Enter the task in that terminal. Normal client onboarding, permissions and project trust checks still apply.
+2. Click **Connect** on an installed Windows client. Cloudex loads or reuses the selected model, enables a loopback API and opens a new Windows Terminal window in the selected project folder. Cloudex uses the installed `wt.exe` alias, including Windows Terminal Preview, and falls back to the system console if Terminal is unavailable. Enter the task in that window. Normal client onboarding, permissions and project trust checks still apply.
 3. Keep Studio open. **Disconnect** revokes the session key and leaves terminals and shared model servers running. Loading another engine or exiting Studio also ends the connection. Reconnect after a restart.
 
 | Client | Connection |

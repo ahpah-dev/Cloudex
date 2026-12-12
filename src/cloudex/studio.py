@@ -152,7 +152,7 @@ class Runtime:
                 key = self.agent_key or secrets.token_urlsafe(32)
                 if name:
                     try:
-                        agents.launch(name, folder, port, key, self.engine.window)
+                        terminal = agents.launch(name, folder, port, key, self.engine.window)
                     except subprocess.TimeoutExpired:
                         raise RuntimeError(
                             "The agent setup timed out. Check the CLI installation."
@@ -162,7 +162,7 @@ class Runtime:
                     done=True,
                     active=self.key,
                     window=self.engine.window,
-                    **({} if name else {"token": key}),
+                    **({"terminal": terminal} if name else {"token": key}),
                 )
                 return
             if action == "unload":

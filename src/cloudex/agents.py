@@ -267,6 +267,53 @@ max_context_length = {window}
     return args, env, setup
 
 
+def windows_terminal():
+    # Prefer the user's selected app execution alias, including Terminal Preview.
+    apps = (
+        Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+        / "Microsoft/WindowsApps"
+    )
+    for directory in (
+        apps,
+        apps / "Microsoft.WindowsTerminal_8wekyb3d8bbwe",
+        apps / "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe",
+    ):
+        alias = directory / "wt.exe"
+        if alias.is_file():
+            return str(alias)
+    return None
+
+
+def open_terminal(name, argv, folder, env):
+    terminal = windows_terminal()
+    if terminal:
+        # wt parses its arguments a second time. Preserve literal TOML quotes in
+        # Codex overrides and escape WT's command separator. Keep user-supplied
+        # project paths out of this parser entirely by inheriting cwd via -d .
+        args = [arg.replace('"', r"\"").replace(";", r"\;") for arg in argv]
+        cmd = [
+            terminal,
+            "-w",
+            "new",
+            "new-tab",
+            "--title",
+            "Cloudex · " + CLIENTS[name],
+            "--suppressApplicationTitle",
+            "-d",
+            ".",
+            "--",
+            *args,
+        ]
+        try:
+            subprocess.Popen(cmd, cwd=folder, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+            return "Windows Terminal"
+        except FileNotFoundError:
+            # App execution aliases can disappear during a Store update.
+            pass
+    subprocess.Popen(argv, env=env, cwd=folder, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    return "system console"
+
+
 def launch(name, folder, port, token, window):
     executable = command(name)
     if not executable:
@@ -306,6 +353,4 @@ def launch(name, folder, port, token, window):
             raise RuntimeError(
                 "Cline could not configure its isolated provider. Check your CLI version."
             )
-    subprocess.Popen(
-        executable + args, env=env, cwd=folder, creationflags=subprocess.CREATE_NEW_CONSOLE
-    )
+    return open_terminal(name, executable + args, folder, env)

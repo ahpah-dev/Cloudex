@@ -36,7 +36,10 @@ def test_agent_launch_is_scoped(tmp_path, monkeypatch):
     monkeypatch.setattr(agents.subprocess, "Popen", lambda *a, **kw: calls.append((a, kw)))
     folder = tmp_path / "project & spaces"
     folder.mkdir()
-    agents.launch("claude", agents.project(str(folder)), 47831, "session", 16384)
+    assert (
+        agents.launch("claude", agents.project(str(folder)), 47831, "session", 16384)
+        == "system console"
+    )
     (cmd,), opts = calls.pop()
     assert cmd == ["agent.exe", "--model", "cloudex"]
     assert opts["cwd"] == folder.resolve() and opts["creationflags"] == 123
@@ -48,3 +51,28 @@ def test_agent_launch_is_scoped(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         agents.launch("arbitrary", tmp_path, 47831, "session", 4096)
     assert not calls
+
+
+@pytest.mark.parametrize("alias_dir", ["", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe"])
+def test_terminal_preserves_local_provider_and_working_directory(tmp_path, monkeypatch, alias_dir):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    terminal = tmp_path / "Microsoft/WindowsApps" / alias_dir / "wt.exe"
+    terminal.parent.mkdir(parents=True)
+    terminal.touch()
+    folder = tmp_path / "coding & project; new-tab"
+    folder.mkdir()
+    calls = []
+    monkeypatch.setattr(agents, "command", lambda _: ["node.exe", "path with spaces/codex.js"])
+    monkeypatch.setattr(agents.subprocess, "CREATE_NO_WINDOW", 42, raising=False)
+    monkeypatch.setattr(
+        agents.subprocess, "Popen", lambda argv, **kwargs: calls.append((argv, kwargs))
+    )
+    assert agents.launch("codex", folder, 47831, "session-key", 16384) == "Windows Terminal"
+    ((argv, opts),) = calls
+    assert argv[:4] == [str(terminal), "-w", "new", "new-tab"]
+    assert argv[argv.index("-d") + 1] == "."
+    assert opts["cwd"] == folder and str(folder) not in argv
+    assert argv[argv.index("--") + 1 :][:2] == ["node.exe", "path with spaces/codex.js"]
+    assert r"model_providers.cloudex.base_url=\"http://127.0.0.1:47831/v1\"" in argv
+    assert opts["env"]["CLOUDEX_API_KEY"] == "session-key" and "session-key" not in str(argv)
+    assert not opts.get("shell") and opts["creationflags"] == 42

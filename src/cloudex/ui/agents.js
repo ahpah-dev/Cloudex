@@ -88,7 +88,7 @@ async function agentPanel(){
          settings.model=choice;settings.adapter="";save();
          if(agent){
            localStorage.setItem("cloudex.project",JSON.stringify(project));
-           notify(agent.name+" launched. Check its terminal for any setup prompts.");
+           notify(agent.name+" launched in "+(e.terminal||"a new terminal")+". Check for setup prompts there.");
          }else{
            editorProfiles(details,e.token,e.window);
            notify("Use this session key only with trusted local clients.");
@@ -114,7 +114,7 @@ async function agentPanel(){
      const b=node("button",null,"agentLaunch");
      const name=node("span",a.name);name.append(node("small","Connect"));
      b.append(name);b.insertAdjacentHTML("beforeend",icon("external"));
-     b.title="Launch "+a.name+" in a new terminal";
+     b.title="Open "+a.name+" in Windows Terminal when available";
      b.dataset.agent=a.id;
      b.onclick=()=>run("connect",a);grid.append(b);
    }
