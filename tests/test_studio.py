@@ -1,6 +1,7 @@
 import http.client
 import json
 import threading
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -69,6 +70,32 @@ def test_loopback_and_origin():
             client.request("GET", "/")
             assert b"Ask Cloudex" in client.getresponse().read()
             client.close()
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_studio_exclusive_listener():
+    with studio.StudioServer(("127.0.0.1", 0), studio.Handler) as first:
+        address = first.server_address
+        with pytest.raises(OSError):
+            studio.StudioServer(address, studio.Handler).server_close()
+
+
+def test_agent_assets_and_inventory():
+    with studio.StudioServer(("127.0.0.1", 0), studio.Handler) as server:
+        server.runtime = studio.Runtime()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with closing(http.client.HTTPConnection(*server.server_address, timeout=5)) as client:
+                client.request("GET", "/")
+                assert b'src="agents.js"' in client.getresponse().read()
+                client.request("GET", "/agents.js")
+                assert b"function agentPanel(" in client.getresponse().read()
+                client.request("POST", "/agents", "{}", {"X-Cloudex": "1"})
+                data = json.load(client.getresponse())
+                assert any(item["id"] == "codex" for item in data["clients"])
         finally:
             server.shutdown()
             thread.join()

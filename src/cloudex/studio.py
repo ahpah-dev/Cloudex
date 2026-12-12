@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -331,6 +332,17 @@ class Runtime:
         send(done=True, stats=result, adapter=name)
 
 
+class StudioServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR lets two live servers bind to the same loopback port.
+    # A second launch should reach main's existing-instance path instead.
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self):
+        if sys.platform == "win32":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 class Handler(BaseHTTPRequestHandler):
     def allowed(self):
         host = f"127.0.0.1:{self.server.server_port}"
@@ -542,7 +554,7 @@ def main():
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", options.port), Handler)
+        server = StudioServer(("127.0.0.1", options.port), Handler)
     except OSError:
         with urlopen(url + "/info", timeout=3) as reply:
             if json.load(reply).get("app") != "Cloudex":

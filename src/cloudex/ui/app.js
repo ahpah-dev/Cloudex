@@ -83,7 +83,7 @@ function display(){
  const loaded=info.active && key.every((value,i)=>value===info.active[i]);
  const ready=loaded && (gguf?info.active[5]:"Local · "+info.active[5].toUpperCase());
  $("#state").textContent=task && task.kind!=="chat"?"Working":ready||(settings.model?"Local engine":"No model");
- if(dialog.open && panel==="agents")agentStatus();
+ if(dialog.open && panel==="agents" && typeof agentStatus==="function")agentStatus();
  if(dialog.open && panel==="models")updateLoaded();
  $("#status").classList.toggle("wait",!settings.model || !!task);
  $("#send").innerHTML=icon(task?.kind==="chat"?"stop":"up");
@@ -379,10 +379,34 @@ function modelPanel(){
  content.append(node("p","Models load on first use. To add a model manually, copy its GGUF files or Safetensors folder into the models folder and refresh."));
  row(["Open folder",()=>job("folder")],["Refresh",async()=>{await refresh();openPanel("models");}]);
 }
+async function showAgents(){
+ const loading=node("p","Loading coding agents…");
+ content.append(loading);
+ try{
+   if(typeof agentPanel!=="function"){
+     await new Promise((resolve,reject)=>{
+       const script=node("script");
+       script.onload=resolve;script.onerror=reject;
+       script.src="/agents.js";document.head.append(script);
+     });
+   }
+   if(!info.gguf)await refresh();
+   if(!loading.isConnected||!dialog.open)return;
+   loading.remove();
+   await agentPanel();
+ }catch{
+   if(panel!=="agents"||!dialog.open)return;
+   content.replaceChildren(node("p","Coding agents couldn’t load. If you just updated Cloudex, close all Studio windows, wait three minutes, then reopen Cloudex."));
+   row(["Try again",()=>openPanel("agents"),true]);
+ }
+}
 function openPanel(kind){
  panel=kind;
  content.replaceChildren();notify("");$("h2").textContent=titles[kind];
- if(kind==="agents")agentPanel();
+ if(kind==="agents"){
+   if(!dialog.open)dialog.showModal();
+   return showAgents();
+ }
  else if(kind==="style"){
    for(const [key,[description]] of Object.entries(styles)){
      if(key==="Quick"&&!isQwen4())continue;

@@ -105,6 +105,7 @@ async function agentPanel(){
  model.onchange=()=>{details.replaceChildren(enable);notify(info.connected?"Connecting another model ends the current session.":"");};
  try{
    const r=await fetch("/agents",{method:"POST",headers:{"X-Cloudex":"1"},body:"{}"});
+   if(!r.ok)throw Error("Agent list unavailable");
    const data=await r.json();
    folder.value=get("project",data.folder);
    const missing=[];
@@ -123,5 +124,9 @@ async function agentPanel(){
      grid.after(note);
    }
    if(!grid.childElementCount)editors.open=true;
- }catch{if(panel==="agents")notify("Could not detect clients. Restart Studio to reload the coding API.",true);}
+ }catch{
+   if(panel!=="agents"||!grid.isConnected)return;
+   notify("Could not detect clients. If you just updated Cloudex, restart Studio and try again.",true);
+   row(["Try again",()=>openPanel("agents")]);
+ }
 }
